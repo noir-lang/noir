@@ -2,6 +2,7 @@ use acvm::{AcirField, FieldElement};
 
 use crate::brillig::brillig_gen::brillig_block::{BrilligBlock, type_of_binary_operation};
 use crate::brillig::brillig_gen::brillig_fn::FunctionContext;
+use crate::brillig::brillig_gen::variable_liveness::binary_op_transient_register_demand;
 use crate::brillig::brillig_ir::brillig_variable::SingleAddrVariable;
 use crate::brillig::brillig_ir::registers::{Allocated, RegisterAllocator};
 use crate::brillig::brillig_ir::{BrilligBinaryOp, BrilligContext, SignedDivisionOperator};
@@ -19,6 +20,7 @@ impl<Registers: RegisterAllocator> BrilligBlock<'_, Registers> {
         binary: &Binary,
         dfg: &DataFlowGraph,
         result_variable: SingleAddrVariable,
+        result_id: Option<ValueId>,
     ) {
         let binary_type = type_of_binary_operation(
             dfg[binary.lhs].get_type().as_ref(),
@@ -27,6 +29,21 @@ impl<Registers: RegisterAllocator> BrilligBlock<'_, Registers> {
 
         let left = self.convert_ssa_single_addr_value(binary.lhs, dfg);
         let right = self.convert_ssa_single_addr_value(binary.rhs, dfg);
+
+        let transient_needed = binary_op_transient_register_demand(binary, dfg);
+        if transient_needed > 0 {
+            if let Some(result_id) = result_id {
+                self.ensure_register_capacity_excluding(
+                    transient_needed,
+                    &[binary.lhs, binary.rhs, result_id],
+                );
+            } else {
+                self.ensure_register_capacity_excluding(
+                    transient_needed,
+                    &[binary.lhs, binary.rhs],
+                );
+            }
+        }
 
         let (is_field, is_signed) = match binary_type {
             Type::Numeric(numeric_type) => match numeric_type {
@@ -333,7 +350,7 @@ impl<Registers: RegisterAllocator> BrilligBlock<'_, Registers> {
     ) {
         let [result_value] = dfg.instruction_result(instruction_id);
         let result_var = self.define_single_addr_variable(result_value, dfg);
-        self.convert_ssa_binary(binary, dfg, result_var);
+        self.convert_ssa_binary(binary, dfg, result_var, Some(result_value));
     }
 
     /// Generate Brillig opcodes to constrain two values to be equal to each other.
@@ -365,11 +382,13 @@ impl<Registers: RegisterAllocator> BrilligBlock<'_, Registers> {
 
             // Otherwise we need to perform the equality explicitly.
             _ => {
+                self.ensure_register_capacity(1);
                 let condition = self.brillig_context.allocate_single_addr_bool();
                 self.convert_ssa_binary(
                     &Binary { lhs, rhs, operator: BinaryOp::Eq },
                     dfg,
                     *condition,
+                    None,
                 );
                 condition
             }
