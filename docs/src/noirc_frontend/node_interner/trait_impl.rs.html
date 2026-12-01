@@ -380,8 +380,8 @@
 <a href=#380 id=380 data-nosnippet>380</a>            obligations.extend(<span class="self">self</span>.instantiated_where_clause(<span class="kw-2">*</span>existing, <span class="kw-2">&amp;</span>instantiation_bindings));
 <a href=#381 id=381 data-nosnippet>381</a>            <span class="comment">// How much of the obligations' unknowns `bindings` decides: one for each unknown with
 <a href=#382 id=382 data-nosnippet>382</a>            // a known head, and one more for each that is fully known. That is at most twice the
-<a href=#383 id=383 data-nosnippet>383</a>            // number of unknowns, so the loop ends even if the bindings hold a cycle. An impl's
-<a href=#384 id=384 data-nosnippet>384</a>            // own generics are fresh each time it serves a bound, so they aren't counted.
+<a href=#383 id=383 data-nosnippet>383</a>            // number of unknowns, so the loop ends. An impl's own generics are fresh each time it
+<a href=#384 id=384 data-nosnippet>384</a>            // serves a bound, so they aren't counted.
 <a href=#385 id=385 data-nosnippet>385</a>            </span><span class="kw">let </span>unknowns = unknowns_of(<span class="kw-2">&amp;</span>obligations);
 <a href=#386 id=386 data-nosnippet>386</a>            <span class="kw">let </span>decided = |bindings: <span class="kw-2">&amp;</span>TypeBindings| -&gt; usize {
 <a href=#387 id=387 data-nosnippet>387</a>                unknowns
