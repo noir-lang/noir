@@ -667,3 +667,32 @@ fn macro_unquote_captured_closure_cannot_be_inlined() {
     "#;
     check_errors(src);
 }
+
+/// Assigning `(p, q, 1)` into an array of `(q, r, p)` makes `p`, `q` and `r` one numeric type, so
+/// passing a `Field` as `q` and a `u8` as `r` is a type error, whichever tuple is assigned to the
+/// other.
+#[test_case::test_case("(q, r, p)", "(p, q, 1)" ; "rotation_in_array")]
+#[test_case::test_case("(p, q, 1)", "(q, r, p)" ; "rotation_in_assignment")]
+fn numeric_rotation_in_array_assignment_relates_every_closure_parameter(
+    array_element: &str,
+    assigned: &str,
+) {
+    let src = format!(
+        r#"
+    fn main(a: Field, b: u8) -> pub u8 {{
+                                    ^^ expected type u8, found type Field
+                                    ~~ expected u8 because of return type
+        let g = |p, q, r| {{
+            let mut arr = [{array_element}];
+            arr[0] = {assigned};
+            let (_, x, _) = arr[0];
+            x
+        }};
+        g(7, a, b)
+        ~~~~~~~~~~ Field returned here
+                ^ Expected type Field, found type u8
+    }}
+    "#
+    );
+    check_errors(&src);
+}

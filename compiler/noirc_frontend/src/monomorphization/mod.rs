@@ -65,7 +65,7 @@ use crate::{
         expr::*,
         function::Parameters,
         stmt::{HirAssignStatement, HirLValue, HirLetStatement, HirPattern, HirStatement},
-        types::resolve_type_bindings,
+        types::debug_assert_bindings_idempotent,
     },
     node_interner::{self, DefinitionKind, NodeInterner, StmtId, TraitImplKind},
 };
@@ -355,6 +355,7 @@ impl<'interner> Monomorphizer<'interner> {
     /// Only the entries `bindings` touches are saved and restored, so the cost is proportional to
     /// `bindings` rather than to the whole substitution.
     fn with_bindings<T>(&mut self, bindings: TypeBindings, f: impl FnOnce(&mut Self) -> T) -> T {
+        debug_assert_bindings_idempotent(&bindings);
         let overwritten: Vec<_> = bindings
             .into_iter()
             .map(|(id, binding)| (id, self.function.substitution.insert(id, binding)))
@@ -3429,7 +3430,7 @@ pub fn compute_impl_bindings(
             }
         })?;
 
-        resolve_type_bindings(&mut bindings);
+        debug_assert_bindings_idempotent(&bindings);
     }
 
     Ok(bindings)

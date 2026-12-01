@@ -1,0 +1,13 @@
+---
+source: tooling/nargo_cli/tests/execute.rs
+expression: expanded_code
+---
+fn main() {
+    let a1: [Field; 1] = [1_Field];
+    let a2: [Field; 2] = [1_Field, 2_Field];
+    let a3: [Field; 3] = [1_Field, 2_Field, 3_Field];
+    let f: fn(Field, Field) -> Field = |a: Field, b: Field| -> Field { a - b };
+    assert(a1.fold(10_Field, f) == 9_Field);
+    assert(a2.fold(10_Field, f) == 7_Field);
+    assert(a3.fold(10_Field, f) == 4_Field);
+}

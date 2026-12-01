@@ -380,8 +380,8 @@ impl NodeInterner {
             obligations.extend(self.instantiated_where_clause(*existing, &instantiation_bindings));
             // How much of the obligations' unknowns `bindings` decides: one for each unknown with
             // a known head, and one more for each that is fully known. That is at most twice the
-            // number of unknowns, so the loop ends even if the bindings hold a cycle. An impl's
-            // own generics are fresh each time it serves a bound, so they aren't counted.
+            // number of unknowns, so the loop ends. An impl's own generics are fresh each time it
+            // serves a bound, so they aren't counted.
             let unknowns = unknowns_of(&obligations);
             let decided = |bindings: &TypeBindings| -> usize {
                 unknowns
