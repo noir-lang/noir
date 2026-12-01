@@ -806,3 +806,29 @@ fn solves_exact_multiplied_generics() {
     "#;
     assert_no_errors(src);
 }
+
+/// `same` relates `x3`, `x2`, `x1` and `[0; 3]` in a chain, so `N % 2` for the length of `x3`
+/// must evaluate to `1` while the chain is still being unified.
+#[test]
+fn arithmetic_generic_over_a_chain_of_unified_lengths() {
+    let src = r#"
+    fn arr<let N: u32>() -> [Field; N] {
+        [0; N]
+    }
+
+    fn g<let N: u32>(_x: [Field; N]) -> [Field; N % 2] {
+        [0; N % 2]
+    }
+
+    fn same<T>(_x: T, _y: T) {}
+
+    fn main() {
+        let x1 = arr();
+        let x2 = arr();
+        let x3 = arr();
+        let y = g(x3);
+        same((x2, x1, [0; 3], y), (x3, x2, x1, [0; 1]));
+    }
+    "#;
+    assert_no_errors(src);
+}

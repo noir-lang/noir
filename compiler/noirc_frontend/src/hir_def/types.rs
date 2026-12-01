@@ -3739,4 +3739,46 @@ mod tests {
         map.insert(second, "b::Tr");
         assert_eq!(map.len(), 2);
     }
+
+    fn unbound_var(id: usize, kind: Kind) -> Type {
+        Type::TypeVariable(TypeVariable::unbound(TypeVariableId(id), kind))
+    }
+
+    /// Unifying `(b, c, a)` with `(a, b, c)` makes `a`, `b` and `c` the same type, whichever side
+    /// the rotation is on.
+    #[test_case::test_case(Kind::Normal, false ; "normal")]
+    #[test_case::test_case(Kind::Normal, true ; "normal_mirrored")]
+    #[test_case::test_case(Kind::IntegerOrField, false ; "integer_or_field")]
+    #[test_case::test_case(Kind::IntegerOrField, true ; "integer_or_field_mirrored")]
+    fn unifying_type_variables_in_rotation_makes_them_one_type(kind: Kind, mirrored: bool) {
+        let [a, b, c] = [0, 1, 2].map(|id| unbound_var(id, kind.clone()));
+        let rotated = Type::Tuple(vec![b.clone(), c.clone(), a.clone()]);
+        let in_order = Type::Tuple(vec![a.clone(), b.clone(), c.clone()]);
+        let (lhs, rhs) = if mirrored { (in_order, rotated) } else { (rotated, in_order) };
+
+        assert!(lhs.unify(&rhs).is_ok(), "{lhs:?} does not unify with {rhs:?}");
+
+        assert!(a.unify(&Type::FieldElement).is_ok());
+        assert_eq!(b.follow_bindings(), Type::FieldElement);
+        assert_eq!(c.follow_bindings(), Type::FieldElement);
+    }
+
+    /// Unifying `(p, q, t)` with `(q, r, p)` makes `p`, `q`, `r` and the numeric `t` one type, so
+    /// `q` and `r` cannot afterwards be given different types.
+    #[test_case::test_case(false ; "in_order")]
+    #[test_case::test_case(true ; "mirrored")]
+    fn unifying_a_rotation_with_a_numeric_variable_keeps_every_equality(mirrored: bool) {
+        let [p, q, r] = [0, 1, 2].map(|id| unbound_var(id, Kind::Normal));
+        let t = unbound_var(3, Kind::IntegerOrField);
+        let lhs = Type::Tuple(vec![p.clone(), q.clone(), t]);
+        let rhs = Type::Tuple(vec![q.clone(), r.clone(), p]);
+        let (lhs, rhs) = if mirrored { (rhs, lhs) } else { (lhs, rhs) };
+
+        assert!(lhs.unify(&rhs).is_ok(), "{lhs:?} does not unify with {rhs:?}");
+
+        let u8 = Type::Integer(Signedness::Unsigned, IntegerBitSize::Eight);
+        assert!(r.unify(&u8).is_ok());
+        assert_eq!(q.follow_bindings(), u8);
+        assert!(q.unify(&Type::FieldElement).is_err());
+    }
 }
