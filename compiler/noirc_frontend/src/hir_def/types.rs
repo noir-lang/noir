@@ -459,6 +459,55 @@ pub fn resolve_type_bindings(bindings: &mut TypeBindings) {
     }
 }
 
+/// Adds `var := typ` to the bindings a unification has not committed yet.
+///
+/// Unification keeps these bindings idempotent: no replacement mentions a type variable that the
+/// bindings replace. A single [`Type::substitute`] then resolves a type all the way through them,
+/// which the self-binding and occurs checks in `try_bind_to` and `try_bind_to_polymorphic_int`
+/// rely on: a check against a partly resolved type can bind a variable to itself through a chain,
+/// or replace a binding and lose the equality it records. So `typ` must already be substituted
+/// against `bindings`, and each replacement that mentions `var` is substituted with `typ`.
+fn insert_pending_binding(bindings: &mut TypeBindings, var: &TypeVariable, kind: Kind, typ: Type) {
+    let id = var.id();
+    assert!(
+        !bindings.contains_key(&id),
+        "type variable {id:?} already has a pending binding; binding it again to {typ:?} would lose an equality",
+    );
+    debug_assert!(!typ.occurs(id), "pending binding of {id:?} to {typ:?} is cyclic");
+    debug_assert!(
+        bindings.keys().all(|key| !typ.occurs(*key)),
+        "pending binding of {id:?} to {typ:?} mentions a type variable with a pending binding",
+    );
+
+    let new_binding = TypeBindings::from_iter([(id, (var.clone(), kind, typ))]);
+    for (_, _, replacement) in bindings.values_mut() {
+        if replacement.occurs(id) {
+            *replacement = replacement.substitute(&new_binding);
+        }
+    }
+    bindings.extend(new_binding);
+    debug_assert_bindings_idempotent(bindings);
+}
+
+/// Checks, in debug builds, that no replacement in `bindings` mentions a type variable that
+/// `bindings` replaces.
+///
+/// [`Type::substitute`] uses each replacement as it is, so it resolves a type all the way through
+/// `bindings` only when they are idempotent. Code that substitutes or commits bindings built by
+/// unification relies on that.
+pub(crate) fn debug_assert_bindings_idempotent(bindings: &TypeBindings) {
+    if cfg!(debug_assertions) {
+        for (id, (_, _, replacement)) in bindings {
+            for key in bindings.keys() {
+                assert!(
+                    !replacement.occurs(*key),
+                    "type bindings are not idempotent: the replacement {replacement:?} of {id:?} mentions {key:?}, which is also replaced",
+                );
+            }
+        }
+    }
+}
+
 /// Represents a struct or enum type in the type system. Each instance of this
 /// rust struct will be shared across all `Type::DataType` variants that represent
 /// the same struct or enum type.
@@ -2196,11 +2245,11 @@ impl Type {
         let this = self.substitute(bindings).follow_bindings();
         match &this {
             Type::Integer(..) => {
-                bindings.insert(target_id, (var.clone(), Kind::Integer, this));
+                insert_pending_binding(bindings, var, Kind::Integer, this);
                 Ok(())
             }
             Type::FieldElement if !only_integer => {
-                bindings.insert(target_id, (var.clone(), Kind::IntegerOrField, this));
+                insert_pending_binding(bindings, var, Kind::IntegerOrField, this);
                 Ok(())
             }
             Type::TypeVariable(self_var) => {
@@ -2211,7 +2260,7 @@ impl Type {
                     }
                     // Avoid infinitely recursive bindings
                     TypeBinding::Unbound(id, _) if *id == target_id => Ok(()),
-                    TypeBinding::Unbound(new_target_id, Kind::IntegerOrField) => {
+                    TypeBinding::Unbound(_, Kind::IntegerOrField) => {
                         let type_var_kind = Kind::IntegerOrField;
                         if only_integer {
                             let var_clone = var.clone();
@@ -2219,29 +2268,30 @@ impl Type {
                             // Integer is more specific than IntegerOrField so we bind the type
                             // variable to Integer instead.
                             let clone = Type::TypeVariable(var_clone);
-                            bindings
-                                .insert(*new_target_id, (self_var.clone(), type_var_kind, clone));
+                            insert_pending_binding(bindings, self_var, type_var_kind, clone);
                         } else {
-                            bindings.insert(
-                                target_id,
-                                (var.clone(), Kind::IntegerOrField, this.clone()),
+                            insert_pending_binding(
+                                bindings,
+                                var,
+                                Kind::IntegerOrField,
+                                this.clone(),
                             );
                         }
                         Ok(())
                     }
-                    TypeBinding::Unbound(_new_target_id, Kind::Integer) => {
+                    TypeBinding::Unbound(_, Kind::Integer) => {
                         Kind::Integer.unify(&Kind::Integer)?;
-                        bindings.insert(target_id, (var.clone(), Kind::Integer, this.clone()));
+                        insert_pending_binding(bindings, var, Kind::Integer, this.clone());
                         Ok(())
                     }
-                    TypeBinding::Unbound(new_target_id, type_var_kind) => {
+                    TypeBinding::Unbound(_, type_var_kind) => {
                         let var_clone = var.clone();
                         // Bind to the most specific type variable kind
                         let clone_kind =
                             if only_integer { Kind::Integer } else { Kind::IntegerOrField };
                         clone_kind.unify(type_var_kind)?;
                         let clone = Type::TypeVariable(var_clone);
-                        bindings.insert(*new_target_id, (self_var.clone(), clone_kind, clone));
+                        insert_pending_binding(bindings, self_var, clone_kind, clone);
                         Ok(())
                     }
                 }
@@ -2286,7 +2336,8 @@ impl Type {
         if this.occurs(target_id) {
             Err(UnificationError)
         } else {
-            bindings.insert(target_id, (var.clone(), this.kind().into_owned(), this));
+            let kind = this.kind().into_owned();
+            insert_pending_binding(bindings, var, kind, this);
             Ok(())
         }
     }
@@ -2308,6 +2359,7 @@ impl Type {
     /// that. A pass reading an already-elaborated program applies bindings with
     /// [`Type::substitute`] instead.
     pub fn apply_type_bindings(bindings: TypeBindings) {
+        debug_assert_bindings_idempotent(&bindings);
         for (type_variable, _kind, binding) in bindings.into_values() {
             type_variable.bind(binding);
         }
