@@ -3522,6 +3522,17 @@ mod tests {
         Type::TypeVariable(type_var).substitute(&bindings);
     }
 
+    /// Kind unification runs in the middle of a type unification and commits nothing, so it must
+    /// not need a binding. A numeric kind's type is `Field` or an integer type, so unifying two
+    /// numeric kinds never does, and debug builds reject a pair that would.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unifying numeric kinds needs no type bindings")]
+    fn unifying_numeric_kinds_that_need_a_binding_panics() {
+        let var = Type::TypeVariable(TypeVariable::unbound(TypeVariableId(0), Kind::Normal));
+        Kind::numeric(var).unifies(&Kind::u32());
+    }
+
     /// `Type::eq` unwraps a `CheckedCast` and compares its `to` type, so any type that is equal to
     /// a `CheckedCast` must also hash the same as it. Monomorphization keys its function cache on
     /// `Type`, so a mismatch here silently duplicates instantiations.
