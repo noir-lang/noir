@@ -14,9 +14,12 @@ the way through a map only when the map is **idempotent**: no replacement mentio
 variable that the map replaces. With `'c := 'b` and `'b := 'a`, substituting `'c` gives `'b`,
 not `'a`.
 
-`Type::substitute_fully` repeats the substitution until nothing changes. It is for the maps that
-can legitimately be cyclic, which only the trait impl search in
-[`node_interner/trait_impl.rs`](../compiler/noirc_frontend/src/node_interner/trait_impl.rs) reads.
+`Type::substitute_fully` repeats the substitution until nothing changes, and stops after one pass
+more than there are bindings. The trait impl search in
+[`node_interner/trait_impl.rs`](../compiler/noirc_frontend/src/node_interner/trait_impl.rs) reads
+its bindings through it. Those bindings come from unification, so they are idempotent and one
+pass gives the same result. The bound on the number of passes is defensive: it keeps the search
+finite even if a map holds a cycle.
 
 ## Pending bindings stay idempotent
 
@@ -51,9 +54,10 @@ Unification relies on the map being idempotent wherever it compares a type again
   the impl solves through a nested where clause would otherwise stay an unbound variable in the
   impl body.
 
-`debug_assert_bindings_idempotent` checks the property in debug builds where unification inserts
-a binding, where `Type::apply_type_bindings` commits a map, and where monomorphization applies
-impl-search bindings.
+In debug builds, `insert_pending_binding` checks that each new binding keeps the map idempotent.
+`debug_assert_bindings_idempotent` checks a whole map where `Type::apply_type_bindings` commits it,
+and where monomorphization computes and applies impl bindings (`compute_impl_bindings`,
+`with_bindings`).
 
 The tests in [`hir_def/types.rs`](../compiler/noirc_frontend/src/hir_def/types.rs)
 (`unifying_type_variables_in_rotation_makes_them_one_type`,

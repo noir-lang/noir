@@ -486,7 +486,6 @@ fn insert_pending_binding(bindings: &mut TypeBindings, var: &TypeVariable, kind:
         }
     }
     bindings.extend(new_binding);
-    debug_assert_bindings_idempotent(bindings);
 }
 
 /// Checks, in debug builds, that no replacement in `bindings` mentions a type variable that
@@ -2643,9 +2642,9 @@ impl Type {
     /// Like [`Self::substitute`], but also substitutes inside each replacement, so a type variable
     /// mapped to another one mapped to `Field` gives `Field`.
     ///
-    /// Unification's occurs check doesn't look through `type_bindings`, so they can hold a cycle
-    /// (`?A -> W<?A>`). The substitution then stops after one pass more than there are
-    /// bindings, with a type variable left inside.
+    /// Bindings built by unification are idempotent, so for them this gives the same result as
+    /// [`Self::substitute`]. It stops after one pass more than there are bindings, so it also ends
+    /// on bindings that hold a cycle (`?A -> W<?A>`), with a type variable left inside.
     pub fn substitute_fully(&self, type_bindings: &TypeBindings) -> Type {
         let mut typ = self.clone();
         for _ in 0..=type_bindings.len() {

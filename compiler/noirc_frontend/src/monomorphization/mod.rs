@@ -65,7 +65,7 @@ use crate::{
         expr::*,
         function::Parameters,
         stmt::{HirAssignStatement, HirLValue, HirLetStatement, HirPattern, HirStatement},
-        types::{debug_assert_bindings_idempotent, resolve_type_bindings},
+        types::debug_assert_bindings_idempotent,
     },
     node_interner::{self, DefinitionKind, NodeInterner, StmtId, TraitImplKind},
 };
@@ -3430,7 +3430,7 @@ pub fn compute_impl_bindings(
             }
         })?;
 
-        resolve_type_bindings(&mut bindings);
+        debug_assert_bindings_idempotent(&bindings);
     }
 
     Ok(bindings)
