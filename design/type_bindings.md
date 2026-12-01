@@ -29,7 +29,7 @@ failed unification leaves no trace.
 
 Unifying two kinds (`Kind::unifies`) is a check made in the middle of a type unification, so it
 binds nothing. Two numeric kinds unify along their types, which are `Field` or integer types, so
-that never needs a binding. Debug builds assert it (see
+that never needs a binding. `Kind::unifies` asserts it (see
 `failed_unification_leaves_no_numeric_kind_binding` in
 [`hir_def/types.rs`](../compiler/noirc_frontend/src/hir_def/types.rs)).
 

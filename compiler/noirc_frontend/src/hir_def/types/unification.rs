@@ -58,7 +58,7 @@ impl Kind {
             (Kind::Numeric(lhs), Kind::Numeric(rhs)) => {
                 let mut bindings = TypeBindings::default();
                 let unifies = lhs.try_unify(rhs, &mut bindings).is_ok();
-                debug_assert!(
+                assert!(
                     !unifies || bindings.is_empty(),
                     "unifying numeric kinds needs no type bindings, but {lhs:?} and {rhs:?} need {bindings:?}",
                 );
