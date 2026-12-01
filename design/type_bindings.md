@@ -54,7 +54,7 @@ Unification relies on the map being idempotent wherever it compares a type again
   the impl solves through a nested where clause would otherwise stay an unbound variable in the
   impl body.
 
-In debug builds, `insert_pending_binding` checks that each new binding keeps the map idempotent.
+`insert_pending_binding` asserts that each new binding keeps the map idempotent. In debug builds,
 `debug_assert_bindings_idempotent` checks a whole map where `Type::apply_type_bindings` commits it,
 and where monomorphization computes and applies impl bindings (`compute_impl_bindings`,
 `with_bindings`).

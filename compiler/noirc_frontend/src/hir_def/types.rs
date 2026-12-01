@@ -473,8 +473,8 @@ fn insert_pending_binding(bindings: &mut TypeBindings, var: &TypeVariable, kind:
         !bindings.contains_key(&id),
         "type variable {id:?} already has a pending binding; binding it again to {typ:?} would lose an equality",
     );
-    debug_assert!(!typ.occurs(id), "pending binding of {id:?} to {typ:?} is cyclic");
-    debug_assert!(
+    assert!(!typ.occurs(id), "pending binding of {id:?} to {typ:?} is cyclic");
+    assert!(
         bindings.keys().all(|key| !typ.occurs(*key)),
         "pending binding of {id:?} to {typ:?} mentions a type variable with a pending binding",
     );
