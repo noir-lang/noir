@@ -51,13 +51,17 @@ impl Kind {
             (Kind::IntegerOrField, Kind::Numeric(_typ))
             | (Kind::Numeric(_typ), Kind::IntegerOrField) => true,
 
-            // Kind::Numeric unifies along its Type argument
+            // Kind::Numeric unifies along its Type argument. That type is `Field` or an integer
+            // type, so unifying it needs no bindings. A binding here could not be committed: kinds
+            // are unified in the middle of a type unification, whose own bindings are still
+            // pending and are dropped if it fails.
             (Kind::Numeric(lhs), Kind::Numeric(rhs)) => {
                 let mut bindings = TypeBindings::default();
                 let unifies = lhs.try_unify(rhs, &mut bindings).is_ok();
-                if unifies {
-                    Type::apply_type_bindings(bindings);
-                }
+                assert!(
+                    !unifies || bindings.is_empty(),
+                    "unifying numeric kinds needs no type bindings, but {lhs:?} and {rhs:?} need {bindings:?}",
+                );
                 unifies
             }
 

@@ -3522,6 +3522,24 @@ mod tests {
         Type::TypeVariable(type_var).substitute(&bindings);
     }
 
+    /// Unifying `(n, bool)` with `(3, Field)` fails, so it must leave no binding behind. Binding
+    /// the numeric generic `n` to `3` unifies their kinds, and with `n`'s kind over an unbound
+    /// type variable that would bind it. Kinds are unified in the middle of the outer unification,
+    /// whose bindings are dropped when it fails, so kind unification must not commit anything.
+    /// A numeric kind's type is `Field` or an integer type, so a numeric kind that would need a
+    /// binding is rejected.
+    #[test]
+    #[should_panic(expected = "unifying numeric kinds needs no type bindings")]
+    fn failed_unification_leaves_no_numeric_kind_binding() {
+        let kind_type = TypeVariable::unbound(TypeVariableId(0), Kind::Normal);
+        let kind = Kind::numeric(Type::TypeVariable(kind_type));
+        let n = Type::TypeVariable(TypeVariable::unbound(TypeVariableId(1), kind));
+
+        let lhs = Type::Tuple(vec![n, Type::Bool]);
+        let rhs = Type::Tuple(vec![Type::constant_u32(3), Type::FieldElement]);
+        let _ = lhs.unify(&rhs);
+    }
+
     /// `Type::eq` unwraps a `CheckedCast` and compares its `to` type, so any type that is equal to
     /// a `CheckedCast` must also hash the same as it. Monomorphization keys its function cache on
     /// `Type`, so a mismatch here silently duplicates instantiations.

@@ -27,6 +27,12 @@ Unification does not bind a type variable straight away. `Type::try_unify` colle
 bindings in a map, and `Type::unify` commits them only if the whole unification succeeds, so a
 failed unification leaves no trace.
 
+Unifying two kinds (`Kind::unifies`) is a check made in the middle of a type unification, so it
+binds nothing. Two numeric kinds unify along their types, which are `Field` or integer types, so
+that never needs a binding. `Kind::unifies` asserts it (see
+`failed_unification_leaves_no_numeric_kind_binding` in
+[`hir_def/types.rs`](../compiler/noirc_frontend/src/hir_def/types.rs)).
+
 Every binding unification proposes goes through `insert_pending_binding`, which keeps that map
 idempotent:
 
