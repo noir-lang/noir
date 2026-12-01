@@ -3522,15 +3522,31 @@ mod tests {
         Type::TypeVariable(type_var).substitute(&bindings);
     }
 
-    /// Kind unification runs in the middle of a type unification and commits nothing, so it must
-    /// not need a binding. A numeric kind's type is `Field` or an integer type, so unifying two
-    /// numeric kinds never does, and debug builds reject a pair that would.
+    /// Unifying `(n, bool)` with `(3, Field)` fails, so it must leave no binding behind. Binding
+    /// the numeric generic `n` to `3` unifies their kinds, and with `n`'s kind over an unbound
+    /// type variable that would bind it. Kinds are unified in the middle of the outer unification,
+    /// whose bindings are dropped when it fails, so kind unification must not commit anything.
+    /// A numeric kind's type is `Field` or an integer type, so debug builds reject a numeric kind
+    /// that would need a binding.
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "unifying numeric kinds needs no type bindings")]
-    fn unifying_numeric_kinds_that_need_a_binding_panics() {
-        let var = Type::TypeVariable(TypeVariable::unbound(TypeVariableId(0), Kind::Normal));
-        Kind::numeric(var).unifies(&Kind::u32());
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "unifying numeric kinds needs no type bindings")
+    )]
+    fn failed_unification_leaves_no_numeric_kind_binding() {
+        let kind_type = TypeVariable::unbound(TypeVariableId(0), Kind::Normal);
+        let kind = Kind::numeric(Type::TypeVariable(kind_type.clone()));
+        let n = Type::TypeVariable(TypeVariable::unbound(TypeVariableId(1), kind));
+
+        let lhs = Type::Tuple(vec![n, Type::Bool]);
+        let rhs = Type::Tuple(vec![Type::constant_u32(3), Type::FieldElement]);
+        assert!(lhs.unify(&rhs).is_err());
+
+        assert!(
+            kind_type.binding().is_unbound(),
+            "the failed unification committed the binding {:?} of the kind's type",
+            kind_type.binding(),
+        );
     }
 
     /// `Type::eq` unwraps a `CheckedCast` and compares its `to` type, so any type that is equal to
