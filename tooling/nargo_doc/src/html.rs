@@ -1469,16 +1469,13 @@ impl HTMLCreator {
             let Some(target) = &link.target else { continue };
             let name = &link.name;
             let id = target.id();
-            let anchor = target
-                .name()
-                .map(|name| {
-                    if matches!(target, LinkTarget::StructMember(..)) {
-                        format!("#structfield.{name}") // cSpell:disable
-                    } else {
-                        format!("#{name}")
-                    }
-                })
-                .unwrap_or_default();
+            let anchor = target.name().map_or_default(|name| {
+                if matches!(target, LinkTarget::StructMember(..)) {
+                    format!("#structfield.{name}") // cSpell:disable
+                } else {
+                    format!("#{name}")
+                }
+            });
             let mut line = lines[link.line].clone();
             if let Some(id) = id
                 && let Some(ItemInfo { path: _, uri, class: _, visibility: ItemVisibility::Public }) =

@@ -111,7 +111,7 @@ pub enum Intrinsic {
     /// result: an array whose elements are the decomposition of the argument into the `radix` base, in the endian order depending on the chosen variant.
     /// The type of the result gives the number of limbs to use for the decomposition.
     ToRadix(Endian),
-    /// BlackBox(BlackBoxFunc) - Calls a blackbox function. More details can be found here: [`acvm-repo::acir::::circuit::opcodes::BlackBoxFuncCall`]
+    /// BlackBox(BlackBoxFunc) - Calls a blackbox function. More details can be found here: [`acvm::acir::circuit::opcodes::BlackBoxFuncCall`]
     BlackBox(BlackBoxFunc),
     /// Hint(Hint) - Avoid its arguments to be removed by DIE.
     /// arguments: ... value id
@@ -682,11 +682,7 @@ impl Instruction {
                     };
 
                     let minus_one = IntegerConstant::Signed { value: -1, bit_size };
-                    if IntegerConstant::from_numeric_constant(rhs, typ) == Some(minus_one) {
-                        return true;
-                    }
-
-                    false
+                    IntegerConstant::from_numeric_constant(rhs, typ) == Some(minus_one)
                 }
                 BinaryOp::Shl | BinaryOp::Shr => {
                     // Bit-shifts which are known to be by a number of bits less than the bit size of the type have no side effects.

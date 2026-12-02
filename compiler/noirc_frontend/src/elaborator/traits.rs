@@ -972,11 +972,8 @@ impl Elaborator<'_> {
             return;
         }
 
-        let parent_bounds: Vec<_> = self
-            .interner
-            .try_get_trait(trait_id)
-            .map(|t| t.parent_bounds().collect())
-            .unwrap_or_default();
+        let parent_bounds: Vec<_> =
+            self.interner.try_get_trait(trait_id).map_or_default(|t| t.parent_bounds().collect());
 
         for parent_bound in &parent_bounds {
             // Substitute the child trait's bindings into the parent bound.

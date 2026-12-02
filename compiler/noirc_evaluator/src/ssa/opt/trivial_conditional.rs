@@ -209,10 +209,8 @@ impl Function {
             self.dfg[entry].insert_instruction(instruction);
         }
 
-        let call_stack = self.dfg[entry]
-            .terminator()
-            .map(|terminator| terminator.call_stack())
-            .unwrap_or_default();
+        let call_stack =
+            self.dfg[entry].terminator().map_or_default(|terminator| terminator.call_stack());
         self.dfg[entry].set_terminator(TerminatorInstruction::Jmp {
             destination: join,
             arguments: Vec::new(),

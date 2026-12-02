@@ -1158,8 +1158,7 @@ impl NodeInterner {
             self.methods
                 .get(&key)
                 .and_then(|h| h.get(method_name))
-                .map(|methods| methods.find_trait_methods(typ, has_self_arg, self))
-                .unwrap_or_default()
+                .map_or_default(|methods| methods.find_trait_methods(typ, has_self_arg, self))
         } else {
             Vec::new()
         }
@@ -1190,16 +1189,14 @@ impl NodeInterner {
     /// Same as [`Self::method_candidate_ids`] but for `impl<T>`-style generic
     /// trait impls keyed under `TypeMethodKey::Generic`.
     pub fn generic_method_candidate_ids(&self, method_name: &str) -> Vec<FuncId> {
-        self.generic_methods(method_name)
-            .map(|methods| {
-                methods
-                    .direct
-                    .iter()
-                    .map(|m| m.method)
-                    .chain(methods.trait_impl_methods.iter().map(|m| m.method))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.generic_methods(method_name).map_or_default(|methods| {
+            methods
+                .direct
+                .iter()
+                .map(|m| m.method)
+                .chain(methods.trait_impl_methods.iter().map(|m| m.method))
+                .collect()
+        })
     }
 
     /// Looks up methods at impls for all types `T`, e.g. `impl<T> Foo for T`.
@@ -1212,8 +1209,7 @@ impl NodeInterner {
         has_self_arg: bool,
     ) -> Vec<(FuncId, TraitId, Type)> {
         self.generic_methods(method_name)
-            .map(|methods| methods.find_trait_methods(typ, has_self_arg, self))
-            .unwrap_or_default()
+            .map_or_default(|methods| methods.find_trait_methods(typ, has_self_arg, self))
     }
 
     /// Tags the given identifier with the selected `trait_impl` so that monomorphization

@@ -184,11 +184,7 @@ impl AstPrinter {
                 let typ = if self.show_type_in_let
                     && let_expr.expression.needs_type_inference_from_literal()
                 {
-                    &let_expr
-                        .expression
-                        .return_type()
-                        .map(|typ| format!(": {typ}"))
-                        .unwrap_or_default()
+                    &let_expr.expression.return_type().map_or_default(|typ| format!(": {typ}"))
                 } else {
                     ""
                 };

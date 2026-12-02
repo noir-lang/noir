@@ -668,6 +668,25 @@ pub fn run(project: DebugProject, run_params: RunParams) -> DebugExecutionResult
 
     ref_context.borrow().show_current_vm_status();
 
+    // `command!` converts each argument's parse error with `.into()`. A `String` argument cannot
+    // fail to parse (its error type is `!`), so that conversion is unreachable code.
+    #[allow(unreachable_code)]
+    let update_witness = command! {
+        "update a witness with the given value",
+        (index: u32, value: String) => |index, value| {
+            ref_context.borrow_mut().update_witness(index, value);
+            Ok(CommandStatus::Done)
+        }
+    };
+    #[allow(unreachable_code)]
+    let write_brillig_memory = command! {
+        "update a Brillig memory cell with the given value",
+        (index: usize, value: String, bit_size: u32) => |index, value, bit_size| {
+            ref_context.borrow_mut().write_brillig_memory(index, value, bit_size);
+            Ok(CommandStatus::Done)
+        }
+    };
+
     let mut repl = Repl::builder()
         .add(
             "step",
@@ -799,16 +818,7 @@ pub fn run(project: DebugProject, run_params: RunParams) -> DebugExecutionResult
                 }
             },
         )
-        .add(
-            "witness",
-            command! {
-                "update a witness with the given value",
-                (index: u32, value: String) => |index, value| {
-                    ref_context.borrow_mut().update_witness(index, value);
-                    Ok(CommandStatus::Done)
-                }
-            },
-        )
+        .add("witness", update_witness)
         .add(
             "memory",
             command! {
@@ -819,16 +829,7 @@ pub fn run(project: DebugProject, run_params: RunParams) -> DebugExecutionResult
                 }
             },
         )
-        .add(
-            "memset",
-            command! {
-                "update a Brillig memory cell with the given value",
-                (index: usize, value: String, bit_size: u32) => |index, value, bit_size| {
-                    ref_context.borrow_mut().write_brillig_memory(index, value, bit_size);
-                    Ok(CommandStatus::Done)
-                }
-            },
-        )
+        .add("memset", write_brillig_memory)
         .add(
             "stacktrace",
             command! {

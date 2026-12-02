@@ -2539,7 +2539,7 @@ fn unwrap_expr_value_helper(
                 expr_value = ExprValue::Statement(interner.get_statement_kind(id).clone());
             }
             ExprValue::LValue(LValue::Interned(id, span)) => {
-                expr_value = ExprValue::LValue(interner.get_lvalue(id, span).clone());
+                expr_value = ExprValue::LValue(interner.get_lvalue(id, span));
             }
             ExprValue::Pattern(Pattern::Interned(id, _)) => {
                 expr_value = ExprValue::Pattern(interner.get_pattern(id).clone());

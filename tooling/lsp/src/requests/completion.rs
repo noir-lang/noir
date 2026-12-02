@@ -1258,11 +1258,7 @@ impl Visitor for NodeFinder<'_> {
     }
 
     fn visit_parsed_module(&mut self, parsed_module: &ParsedModule) -> bool {
-        if self.try_complete_function_param_in_parsed_module(parsed_module) {
-            return false;
-        }
-
-        true
+        !self.try_complete_function_param_in_parsed_module(parsed_module)
     }
 
     fn visit_parsed_submodule(&mut self, parsed_sub_module: &ParsedSubModule, _span: Span) -> bool {
@@ -1437,11 +1433,7 @@ impl Visitor for NodeFinder<'_> {
     }
 
     fn visit_noir_trait(&mut self, trait_: &NoirTrait, _: Span) -> bool {
-        if self.try_complete_function_param_in_trait(trait_) {
-            return false;
-        }
-
-        true
+        !self.try_complete_function_param_in_trait(trait_)
     }
 
     fn visit_trait_item_function(

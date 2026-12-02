@@ -1201,8 +1201,7 @@ impl FunctionContext<'_> {
 
         let mut blocks_to_merge = Vec::with_capacity(last_case);
 
-        for i in 0..last_case {
-            let case = &match_expr.cases[i];
+        for case in &match_expr.cases[..last_case] {
             let variant_tag = self.variant_index_value(&case.constructor, tag_type)?;
             let eq = self.builder.insert_binary(tag, BinaryOp::Eq, variant_tag);
 

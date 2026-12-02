@@ -236,5 +236,5 @@ pub enum InternalError {
 
 /// Format the message of a `constrain` instruction so that we can print it.
 fn constraint_message(msg: &Option<String>) -> String {
-    msg.as_ref().map(|msg| format!(", \"{msg}\"")).unwrap_or_default()
+    msg.as_ref().map_or_default(|msg| format!(", \"{msg}\""))
 }

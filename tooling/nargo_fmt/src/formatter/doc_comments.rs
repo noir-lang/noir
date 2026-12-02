@@ -44,7 +44,6 @@ impl Formatter<'_> {
                     self.write_line();
                 }
                 Token::BlockComment(comment, Some(DocStyle::Outer)) => {
-                    let comment = comment.clone();
                     self.write_indentation();
                     self.write_block_comment(&comment, "/**");
                     self.write_line();
