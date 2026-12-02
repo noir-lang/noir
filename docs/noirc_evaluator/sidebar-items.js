@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"macro":["assert_ssa_snapshot"],"mod":["acir","brillig","errors","ssa"]};
+window.SIDEBAR_ITEMS = {"macro":[["assert_ssa_snapshot",1]],"mod":["acir","brillig","errors","ssa"]};

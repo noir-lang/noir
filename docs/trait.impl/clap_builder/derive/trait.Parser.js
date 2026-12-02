@@ -1,9 +1,9 @@
 (function() {
-    var implementors = Object.fromEntries([["noir_execute",[["impl Parser for <a class=\"struct\" href=\"noir_execute/struct.ExecutorCli.html\" title=\"struct noir_execute::ExecutorCli\">ExecutorCli</a>"]]],["noir_inspector",[["impl Parser for <a class=\"struct\" href=\"noir_inspector/cli/struct.InspectorCli.html\" title=\"struct noir_inspector::cli::InspectorCli\">InspectorCli</a>"]]],["noir_profiler",[["impl Parser for <a class=\"struct\" href=\"noir_profiler/cli/struct.ProfilerCli.html\" title=\"struct noir_profiler::cli::ProfilerCli\">ProfilerCli</a>"]]],["noir_ssa",[["impl Parser for <a class=\"struct\" href=\"noir_ssa/cli/struct.SsaCli.html\" title=\"struct noir_ssa::cli::SsaCli\">SsaCli</a>"]]]]);
+    const implementors = Object.fromEntries([["noir_execute",[["impl Parser for <a class=\"struct\" href=\"noir_execute/struct.ExecutorCli.html\" title=\"struct noir_execute::ExecutorCli\">ExecutorCli</a>",0]]],["noir_inspector",[["impl Parser for <a class=\"struct\" href=\"noir_inspector/cli/struct.InspectorCli.html\" title=\"struct noir_inspector::cli::InspectorCli\">InspectorCli</a>",0]]],["noir_profiler",[["impl Parser for <a class=\"struct\" href=\"noir_profiler/cli/struct.ProfilerCli.html\" title=\"struct noir_profiler::cli::ProfilerCli\">ProfilerCli</a>",0]]],["noir_ssa",[["impl Parser for <a class=\"struct\" href=\"noir_ssa/cli/struct.SsaCli.html\" title=\"struct noir_ssa::cli::SsaCli\">SsaCli</a>",0]]]]);
     if (window.register_implementors) {
         window.register_implementors(implementors);
     } else {
         window.pending_implementors = implementors;
     }
 })()
-//{"start":57,"fragment_lengths":[163,182,176,146]}
+//{"start":59,"fragment_lengths":[165,184,178,148]}

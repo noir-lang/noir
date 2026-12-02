@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"macro":["parse_infix"]};
+window.SIDEBAR_ITEMS = {"macro":[["parse_infix",1]]};

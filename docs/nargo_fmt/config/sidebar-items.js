@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ImportsGranularity"],"macro":["config"],"struct":["Config","TomlConfig"]};
+window.SIDEBAR_ITEMS = {"enum":["ImportsGranularity"],"macro":[["config",1]],"struct":["Config","TomlConfig"]};

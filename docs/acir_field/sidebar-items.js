@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["truncate_to"],"macro":["assert_unique_feature","field_wrapper"],"mod":["field_element","generic_ark"],"struct":["GenericFieldElement"],"trait":["AcirField"],"type":["FieldElement"]};
+window.SIDEBAR_ITEMS = {"fn":["truncate_to"],"macro":[["assert_unique_feature",1],["field_wrapper",1]],"mod":["field_element","generic_ark"],"struct":["GenericFieldElement"],"trait":["AcirField"],"type":["FieldElement"]};

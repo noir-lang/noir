@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["LEAF"],"macro":["impl_msgpack_tagged_for_primitive"]};
+window.SIDEBAR_ITEMS = {"constant":["LEAF"],"macro":[["impl_msgpack_tagged_for_primitive",1]]};

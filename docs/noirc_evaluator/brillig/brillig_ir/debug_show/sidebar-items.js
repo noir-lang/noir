@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"macro":["debug_println","default_to_string_impl"],"struct":["DebugShow"],"trait":["DebugToString"]};
+window.SIDEBAR_ITEMS = {"macro":[["debug_println",1],["default_to_string_impl",1]],"struct":["DebugShow"],"trait":["DebugToString"]};

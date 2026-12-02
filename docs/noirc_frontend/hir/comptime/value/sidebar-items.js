@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ExprValue","FormatStringFragment","TypedExpr","Value"],"fn":["parse_tokens","unwrap_rc"],"macro":["int_constructor"],"struct":["Closure"],"type":["StructFields"]};
+window.SIDEBAR_ITEMS = {"enum":["ExprValue","FormatStringFragment","TypedExpr","Value"],"fn":["parse_tokens","unwrap_rc"],"macro":[["int_constructor",1]],"struct":["Closure"],"type":["StructFields"]};
