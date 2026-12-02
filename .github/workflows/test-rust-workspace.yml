@@ -43,7 +43,7 @@ jobs:
       - name: Install nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest@0.9.88
+          tool: nextest@0.9.152
 
       - name: Install mold linker
         run: sudo apt-get update && sudo apt-get install -y mold
@@ -98,7 +98,7 @@ jobs:
       - name: Install nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest@0.9.88
+          tool: nextest@0.9.152
 
       - name: Download archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -141,7 +141,7 @@ jobs:
       - name: Install nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest@0.9.88
+          tool: nextest@0.9.152
 
       - name: Download archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

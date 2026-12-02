@@ -42,7 +42,7 @@ jobs:
       - name: Install nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest@0.9.88
+          tool: nextest@0.9.152
 
       - name: Build and archive tests
         run: cargo nextest archive --workspace --archive-file nextest-archive-arm64.tar.zst
@@ -92,7 +92,7 @@ jobs:
       - name: Install nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest@0.9.88
+          tool: nextest@0.9.152
 
       - name: Download archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

@@ -21,7 +21,7 @@ cargo-binstall-args := if ci == "1" { "--force --locked" } else { "--locked" }
 
 # Installs tools necessary for working with Rust code
 install-rust-tools: install-binstall
-    cargo binstall cargo-nextest@0.9.103 -y {{ cargo-binstall-args }}
+    cargo binstall cargo-nextest@0.9.152 -y {{ cargo-binstall-args }}
     cargo binstall cargo-insta@1.42.2 -y {{ cargo-binstall-args }}
     cargo binstall cargo-mutants@25.3.1 -y {{ cargo-binstall-args }}
 
