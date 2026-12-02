@@ -256,6 +256,11 @@ syn = "3.0"
 # This is required to be able to run `cargo test` in acvm_js due to the `locals exceeds maximum` error.
 # See https://ritik-mishra.medium.com/resolving-the-wasm-pack-error-locals-exceed-maximum-ec3a9d96685b
 opt-level = 1
+# Keeps DWARF in per-codegen-unit `.dwo` files next to the object files rather than copying it into
+# every linked binary. With dozens of test binaries each linking the whole compiler, this cuts the
+# size of `target/` roughly in half while keeping full debug info for backtraces and debuggers.
+# Cargo leaves the flag off on targets that do not support it (e.g. wasm32).
+split-debuginfo = "unpacked"
 
 # release mode with extra checks, e.g. overflow checks
 [profile.release-pedantic]
