@@ -60,11 +60,13 @@ format:
 format-check:
     cargo fmt --all --check
 
-cargo-clippy-args := if ci == "1" { "-Dwarnings" } else { "" }
+# Lint warnings fail the build in CI and are only reported locally. Unlike `-Dwarnings`, cargo's
+# `build.warnings` does not invalidate the build cache when it changes.
+cargo-build-warnings := if ci == "1" { "deny" } else { "warn" }
 
 # Runs clippy on Rust code
 clippy:
-    cargo clippy --all-targets --workspace --locked --release -- {{ cargo-clippy-args }}
+    CARGO_BUILD_WARNINGS={{ cargo-build-warnings }} cargo clippy --all-targets --workspace --locked --release
 
 cargo := if use-cross != "" { "cross" } else { "cargo" }
 
@@ -174,11 +176,11 @@ check-pending-snapshots:
       exit 1
     fi
 
-export RUSTDOCFLAGS := "-Dwarnings -Drustdoc::unescaped_backticks"
+export RUSTDOCFLAGS := "-Drustdoc::unescaped_backticks"
 
 # Generate doc.rs site for Rust code.
 doc:
-    cargo doc --no-deps --document-private-items --workspace
+    CARGO_BUILD_WARNINGS=deny cargo doc --no-deps --document-private-items --workspace
 
 # Noir
 
