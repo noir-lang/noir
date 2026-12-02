@@ -35,6 +35,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # Must be at least `registry.global-min-publish-age` in `.cargo/config.toml` (1 week). Cargo
+    # resolves as if versions younger than that do not exist, so an update to one cannot be applied.
+    cooldown:
+      default-days: 7
     groups:
       codespan:
         patterns:
