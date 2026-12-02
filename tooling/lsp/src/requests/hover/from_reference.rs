@@ -517,8 +517,7 @@ fn format_function(id: FuncId, args: &ProcessRequestCallbackArgs) -> String {
         // only the method's own constraints.
         let impl_where_clause = func_meta
             .impl_id
-            .map(|impl_id| args.interner.get_impl(impl_id).where_clause.clone())
-            .unwrap_or_default();
+            .map_or_default(|impl_id| args.interner.get_impl(impl_id).where_clause.clone());
         let is_from_impl = |constraint: &TraitConstraint| {
             impl_where_clause
                 .iter()

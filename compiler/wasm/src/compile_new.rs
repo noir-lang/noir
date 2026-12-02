@@ -220,7 +220,7 @@ fn prepare_compiler_context(
 
         let crate_id = add_noir_lib(&mut compiler_context, &lib_name);
 
-        crate_names.insert(lib_name.clone(), crate_id);
+        crate_names.insert(lib_name, crate_id);
 
         // Add the dependency edges
         compiler_context.add_dependency_edge(lib_name_string, &root_id, &crate_id)?;

@@ -491,7 +491,7 @@ impl Elaborator<'_> {
                                         location,
                                         generic_name: generic.name.to_string(),
                                         item_kind,
-                                        item_name: item_name.clone(),
+                                        item_name,
                                         is_numeric,
                                     });
                                 }
@@ -524,7 +524,7 @@ impl Elaborator<'_> {
                                         location,
                                         generic_name: generic.name.to_string(),
                                         item_kind: "enum",
-                                        item_name: item_name.clone(),
+                                        item_name,
                                         is_numeric,
                                     });
                                 }

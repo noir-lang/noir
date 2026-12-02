@@ -92,7 +92,7 @@ When changing a potentially niche or subtle part of the language, compiler, or t
 
 ## Build & Development Commands
 
-The project uses `just` as a task runner and `cargo` for Rust builds. Minimum Rust version: 1.89.0. Run `just --list` to see all available commands.
+The project uses `just` as a task runner and `cargo` for Rust builds. Minimum Rust version: 1.100.0. Run `just --list` to see all available commands.
 
 ### Building
 

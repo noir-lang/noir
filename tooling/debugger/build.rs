@@ -95,8 +95,7 @@ fn generate_test_runner_debugger_tests(test_file: &mut File, test_data_dir: &Pat
         let test_dir = &test_dir.path();
 
         let file_name = test_dir.join("src").join("main.nr");
-        let buf_reader =
-            BufReader::new(File::open(file_name.clone()).expect("Could not open file"));
+        let buf_reader = BufReader::new(File::open(file_name).expect("Could not open file"));
         let lines = buf_reader.lines();
         let test_names: Vec<String> = lines
             .filter_map(|line_res| {

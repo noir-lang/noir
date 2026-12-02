@@ -151,7 +151,7 @@ impl<F: std::fmt::Display> std::fmt::Display for BrilligArtifact<F> {
             });
             let labels =
                 labels_by_loc.get(&index).map(|labels| vecmap(labels, short_label).join(", "));
-            destination.or(labels).map(|s| format!(" // {s}")).unwrap_or_default()
+            destination.or(labels).map_or_default(|s| format!(" // {s}"))
         };
 
         writeln!(f, "fn {}", self.name)?;

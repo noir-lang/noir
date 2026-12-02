@@ -996,7 +996,7 @@ impl Elaborator<'_> {
         // Anything that hasn't been removed yet is missing.
         // Fill it in to avoid a panic if we allow named args to be elided, otherwise error.
         for generic in required_args {
-            let name = generic.name.clone();
+            let name = generic.name;
 
             if allow_implicit_named_args {
                 let name = Ident::new(name.as_ref().clone(), location);

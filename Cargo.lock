@@ -3394,7 +3394,6 @@ name = "noir_debugger"
 version = "1.0.0"
 dependencies = [
  "acvm",
- "assert_cmd",
  "bn254_blackbox_solver",
  "codespan-reporting",
  "dap",

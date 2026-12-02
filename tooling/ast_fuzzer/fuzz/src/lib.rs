@@ -117,10 +117,7 @@ pub fn compile_into_circuit_with_ssa_passes_or_die(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         ssa::create_program_with_passes(program.clone(), options, primary, None).unwrap_or_else(
             |e| {
-                panic!(
-                    "failed to compile program: {}{e}",
-                    msg.map(|s| format!("{s}: ")).unwrap_or_default()
-                )
+                panic!("failed to compile program: {}{e}", msg.map_or_default(|s| format!("{s}: ")))
             },
         )
     }));

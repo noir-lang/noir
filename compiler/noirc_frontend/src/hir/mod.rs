@@ -230,7 +230,7 @@ impl Context {
     }
 
     pub fn crate_files(&self, crate_id: &CrateId) -> HashSet<FileId> {
-        self.def_maps.get(crate_id).map(|def_map| def_map.file_ids()).unwrap_or_default()
+        self.def_maps.get(crate_id).map_or_default(|def_map| def_map.file_ids())
     }
 
     /// Activates LSP mode, which will track references for all definitions.
