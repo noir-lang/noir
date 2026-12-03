@@ -287,7 +287,7 @@ impl<F: AcirField + DebugToString, Registers: RegisterAllocator> BrilligContext<
         self.debug_show.enter_context(&label);
         self.context_label = label.clone();
         // Add a context label to the next opcode
-        self.obj.add_label_at_position(label, self.obj.index_of_next_opcode());
+        self.obj.add_label_at_next_opcode(label);
         self.enter_section(0);
         self.next_section = 1;
     }
@@ -295,8 +295,7 @@ impl<F: AcirField + DebugToString, Registers: RegisterAllocator> BrilligContext<
     /// Enter the given section within a basic block.
     pub(super) fn enter_section(&mut self, section: usize) {
         self.current_section = section;
-        self.obj
-            .add_label_at_position(self.current_section_label(), self.obj.index_of_next_opcode());
+        self.obj.add_label_at_next_opcode(self.current_section_label());
     }
 
     /// Create, reserve, and return a new section label.
