@@ -33,6 +33,14 @@ that never needs a binding. `Kind::unifies` asserts it (see
 `failed_unification_leaves_no_numeric_kind_binding` in
 [`hir_def/types.rs`](../compiler/noirc_frontend/src/hir_def/types.rs)).
 
+The elaborator upholds this wherever a numeric kind comes from source: a numeric generic
+(`let N: T`), a trait impl's associated constant and a numeric type alias (`type A: T = ...`).
+An annotation that does not resolve to `Field` or an integer type, including an unbound type
+variable from a `_` placeholder or a spliced `std::meta::typ::fresh_type_variable()`, is reported
+and the kind's type becomes `Type::Error`, which unifies with anything without a binding. The
+annotation is not inferred from how the item is used, because that inference would be a binding
+made by kind unification.
+
 Every binding unification proposes goes through `insert_pending_binding`, which keeps that map
 idempotent:
 

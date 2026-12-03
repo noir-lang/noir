@@ -1457,3 +1457,18 @@ fn struct_pattern_turbofish_on_alias_with_fewer_generics_than_struct() {
     "#;
     assert_no_errors(src);
 }
+
+#[test]
+fn placeholder_numeric_type_alias_type() {
+    let src = r#"
+    type A: _ = 3;
+            ^ The placeholder `_` is not allowed in type alias definitions
+            ^ A has a type of _. The only supported numeric generic types are integers and `Field`.
+            ~ Unsupported numeric generic type
+
+    pub fn foo(x: [Field; A]) -> Field {
+        x[0]
+    }
+    "#;
+    check_errors(src);
+}
