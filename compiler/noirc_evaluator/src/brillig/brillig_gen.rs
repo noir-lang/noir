@@ -290,6 +290,131 @@ mod entry_point {
         ");
     }
 
+    /// Linking appends each function once, the first time it is called, in the order of the
+    /// first calls in the bytecode linked so far, and resolves every call to a function,
+    /// including repeated calls and calls from functions linked earlier, to that single copy.
+    ///
+    /// Here `main` calls f1, f2, f3, f1, f1 calls f3, f2, f3, and f2 calls f3, so the functions
+    /// are linked in the order main, f1, f2, f3.
+    #[test]
+    fn linking_appends_each_function_once_in_order_of_first_call() {
+        let src = "
+        brillig(inline) fn main f0 {
+          b0(v0: u32):
+            v2 = call f1(v0) -> u32
+            v3 = call f2(v2) -> u32
+            v4 = call f3(v3) -> u32
+            v5 = call f1(v4) -> u32
+            return v5
+        }
+        brillig(inline) fn f1 f1 {
+          b0(v0: u32):
+            v2 = call f3(v0) -> u32
+            v3 = call f2(v2) -> u32
+            v4 = call f3(v3) -> u32
+            return v4
+        }
+        brillig(inline) fn f2 f2 {
+          b0(v0: u32):
+            v2 = call f3(v0) -> u32
+            return v2
+        }
+        brillig(inline) fn f3 f3 {
+          b0(v0: u32):
+            v2 = unchecked_add v0, u32 1
+            return v2
+        }
+        ";
+        let ssa = Ssa::from_str(src).unwrap();
+        let options = BrilligOptions::default();
+        let brillig = ssa.to_brillig(&options);
+
+        let args = vec![BrilligParameter::SingleAddr(32)];
+        let entry = gen_brillig_for(ssa.main(), &args, &brillig, &options).unwrap();
+
+        assert_artifact_snapshot!(entry, @r"
+        fn main
+         0: @2 = const u32 1
+         1: @1 = const u32 32837
+         2: @0 = const u32 69
+         3: sp[3] = const u32 1
+         4: sp[4] = const u32 0
+         5: @67 = calldata copy [sp[4]; sp[3]]
+         6: @67 = cast @67 to u32
+         7: sp[2] = @67
+         8: call 13
+         9: @68 = sp[2]
+        10: sp[3] = const u32 68
+        11: sp[4] = const u32 1
+        12: stop @[sp[3]; sp[4]]
+        13: sp[4] = const u32 5
+        14: sp[5] = @0
+        15: sp[7] = sp[2]
+        16: @0 = u32 add @0, sp[4]
+        17: call 42
+        18: @0 = sp[0]
+        19: sp[3] = sp[7]
+        20: sp[4] = const u32 5
+        21: sp[5] = @0
+        22: sp[7] = sp[3]
+        23: @0 = u32 add @0, sp[4]
+        24: call 65
+        25: @0 = sp[0]
+        26: sp[2] = sp[7]
+        27: sp[4] = const u32 5
+        28: sp[5] = @0
+        29: sp[7] = sp[2]
+        30: @0 = u32 add @0, sp[4]
+        31: call 74
+        32: @0 = sp[0]
+        33: sp[3] = sp[7]
+        34: sp[4] = const u32 5
+        35: sp[5] = @0
+        36: sp[7] = sp[3]
+        37: @0 = u32 add @0, sp[4]
+        38: call 42
+        39: @0 = sp[0]
+        40: sp[2] = sp[7]
+        41: return
+        42: sp[4] = const u32 5
+        43: sp[5] = @0
+        44: sp[7] = sp[2]
+        45: @0 = u32 add @0, sp[4]
+        46: call 74
+        47: @0 = sp[0]
+        48: sp[3] = sp[7]
+        49: sp[4] = const u32 5
+        50: sp[5] = @0
+        51: sp[7] = sp[3]
+        52: @0 = u32 add @0, sp[4]
+        53: call 65
+        54: @0 = sp[0]
+        55: sp[2] = sp[7]
+        56: sp[4] = const u32 5
+        57: sp[5] = @0
+        58: sp[7] = sp[2]
+        59: @0 = u32 add @0, sp[4]
+        60: call 74
+        61: @0 = sp[0]
+        62: sp[3] = sp[7]
+        63: sp[2] = sp[3]
+        64: return
+        65: sp[4] = const u32 5
+        66: sp[5] = @0
+        67: sp[7] = sp[2]
+        68: @0 = u32 add @0, sp[4]
+        69: call 74
+        70: @0 = sp[0]
+        71: sp[3] = sp[7]
+        72: sp[2] = sp[3]
+        73: return
+        74: sp[3] = const u32 1
+        75: sp[4] = u32 add sp[2], sp[3]
+        76: sp[2] = sp[4]
+        77: return
+        ");
+    }
+
     #[test]
     fn unreachable_terminator_keeps_jump_targets_in_range() {
         let src = "
