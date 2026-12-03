@@ -651,25 +651,27 @@ pub fn combine_artifacts(
     // The current span is entered on each worker thread so that the optimizer's tracing spans stay
     // nested under it.
     let span = tracing::Span::current();
-    let functions: Vec<SsaCircuitArtifact> = generated_acirs
-        .into_iter()
-        .zip_eq(arg_size_and_visibilities)
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .map(|(acir, arg_size_and_visibility)| {
-            span.in_scope(|| {
-                convert_generated_acir_into_circuit(
-                    acir,
-                    arg_size_and_visibility,
-                    &brillig_side_effects,
-                    // TODO: get rid of these clones
-                    debug_variables.clone(),
-                    debug_functions.clone(),
-                    debug_types.clone(),
-                )
-            })
+    let convert = |(acir, arg_size_and_visibility): (GeneratedAcir<FieldElement>, &Vec<_>)| {
+        span.in_scope(|| {
+            convert_generated_acir_into_circuit(
+                acir,
+                arg_size_and_visibility,
+                &brillig_side_effects,
+                // TODO: get rid of these clones
+                debug_variables.clone(),
+                debug_functions.clone(),
+                debug_types.clone(),
+            )
         })
-        .collect();
+    };
+    let functions: Vec<_> = generated_acirs.into_iter().zip_eq(arg_size_and_visibilities).collect();
+    // A single function is optimized on the current thread, as handing it to the thread pool would
+    // only add overhead.
+    let functions: Vec<SsaCircuitArtifact> = if functions.len() > 1 {
+        functions.into_par_iter().map(convert).collect()
+    } else {
+        functions.into_iter().map(convert).collect()
+    };
 
     let error_types = error_types
         .into_iter()
