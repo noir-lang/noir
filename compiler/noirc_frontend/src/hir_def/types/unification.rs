@@ -51,8 +51,9 @@ impl Kind {
             (Kind::IntegerOrField, Kind::Numeric(_typ))
             | (Kind::Numeric(_typ), Kind::IntegerOrField) => true,
 
-            // Kind::Numeric unifies along its Type argument. That type is `Field` or an integer
-            // type, so unifying it needs no bindings. A binding here could not be committed: kinds
+            // Kind::Numeric unifies along its Type argument. That type is `Field`, an integer
+            // type or `Type::Error` (the elaborator reports any other annotation and uses
+            // `Type::Error` in its place), so unifying it needs no bindings. A binding here could not be committed: kinds
             // are unified in the middle of a type unification, whose own bindings are still
             // pending and are dropped if it fails.
             (Kind::Numeric(lhs), Kind::Numeric(rhs)) => {

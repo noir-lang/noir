@@ -163,6 +163,8 @@ impl Elaborator<'_> {
                     });
 
                 self.push_err(unsupported_typ_err);
+                // Kind unification relies on a numeric kind's type being `Field` or an integer.
+                return Kind::numeric(Type::Error);
             }
             Kind::numeric(typ)
         } else {

@@ -4339,3 +4339,30 @@ fn impl_generic_solved_through_a_nested_where_clause_at_monomorphization() {
     }
     ");
 }
+
+#[test]
+fn placeholder_impl_associated_constant_type() {
+    let src = r#"
+    trait Tr {
+        let N: u32;
+    }
+
+    pub struct Foo {}
+
+    impl Tr for Foo {
+        let N: _ = 3;
+               ^ The placeholder `_` is not allowed in associated type definitions
+               ^ Associated constants may only be a field or integer type
+               ~ Only numeric constants are allowed
+    }
+
+    fn get<T: Tr>() -> u32 {
+        T::N
+    }
+
+    fn main() {
+        let _ = get::<Foo>();
+    }
+    "#;
+    check_errors(src);
+}

@@ -53,6 +53,7 @@ use std::{cell::RefCell, collections::BTreeMap, collections::BTreeSet, rc::Rc};
 
 use crate::{
     Type,
+    ast::UnsupportedNumericGenericType,
     elaborator::types::WildcardDisallowedContext,
     graph::CrateId,
     hir::{
@@ -756,7 +757,19 @@ impl<'context> Elaborator<'context> {
             .impl_trait_is_disallowed
             .replace(types::ImplTraitDisallowedContext::TypeAlias);
         let (typ, num_expr) = if let Some(num_type) = alias.type_alias_def.numeric_type {
-            let num_type = self.resolve_type(num_type, wildcard_allowed);
+            let num_type_location = num_type.location;
+            let mut num_type = self.resolve_type(num_type, wildcard_allowed);
+            // Kind unification relies on a numeric kind's type being `Field` or an integer.
+            if !(num_type.is_field() || num_type.is_integer() || matches!(num_type, Type::Error)) {
+                self.push_err(ResolverError::UnsupportedNumericGenericType(
+                    UnsupportedNumericGenericType {
+                        name: Some(name.to_string()),
+                        typ: num_type.to_string(),
+                        location: num_type_location,
+                    },
+                ));
+                num_type = Type::Error;
+            }
             let kind = Kind::numeric(num_type);
             let num_expr = alias.type_alias_def.typ.typ.try_into_expression();
 
