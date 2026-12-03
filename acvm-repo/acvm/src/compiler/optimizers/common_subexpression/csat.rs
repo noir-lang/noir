@@ -406,40 +406,56 @@ impl<F: AcirField> CSatTransformer<F> {
         // reduce the fan in.
         let mut added_vars = Vec::new();
 
-        while opcode.linear_combinations.len() > self.width {
+        // Each intermediate variable takes the next `width - 1` solvable terms, in order, and the
+        // terms left in the opcode keep their relative order. The only witnesses marked solvable
+        // while slicing are intermediate variables, which are marked solvable as soon as they are
+        // created, so whether a term of the opcode is solvable can be decided once, up front.
+        let solvable_terms: Vec<usize> = opcode
+            .linear_combinations
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, witness))| self.solvable_witness.contains(witness))
+            .map(|(index, _)| index)
+            .collect();
+        let mut solvable_terms = solvable_terms.chunks(self.width - 1);
+        let mut is_sliced = vec![false; opcode.linear_combinations.len()];
+        let mut remaining_terms = opcode.linear_combinations.len();
+
+        while remaining_terms > self.width {
             // Collect as many terms up to the given width-1 and constrain them to an intermediate variable
+            let sliced_terms = solvable_terms.next().unwrap_or_default();
+            // A single term cannot form an intermediate variable, and it leaves the opcode with too many terms.
+            if sliced_terms.len() <= 1 {
+                unreachable!("Could not reduce the expression");
+            }
             let mut intermediate_opcode = Expression::default();
-
-            let mut remaining_linear_terms = Vec::with_capacity(opcode.linear_combinations.len());
-
-            for term in opcode.linear_combinations {
-                if self.solvable_witness.contains(&term.1)
-                    && intermediate_opcode.linear_combinations.len() < self.width - 1
-                {
-                    intermediate_opcode.linear_combinations.push(term);
-                } else {
-                    remaining_linear_terms.push(term);
-                }
+            for &index in sliced_terms {
+                intermediate_opcode.linear_combinations.push(opcode.linear_combinations[index]);
+                is_sliced[index] = true;
             }
-            opcode.linear_combinations = remaining_linear_terms;
-            let not_full = intermediate_opcode.linear_combinations.len() < self.width - 1;
-            if intermediate_opcode.linear_combinations.len() > 1 {
-                let intermediate_var = self.get_or_create_intermediate_var(
-                    intermediate_variables,
-                    intermediate_opcode,
-                    num_witness,
-                );
-                self.mark_solvable(intermediate_var.1);
-                added_vars.push(intermediate_var);
-            } else {
-                // Put back the single term that couldn't form an intermediate variable
-                opcode.linear_combinations.extend(intermediate_opcode.linear_combinations);
-            }
+            remaining_terms -= sliced_terms.len();
+
+            let not_full = sliced_terms.len() < self.width - 1;
+            let intermediate_var = self.get_or_create_intermediate_var(
+                intermediate_variables,
+                intermediate_opcode,
+                num_witness,
+            );
+            self.mark_solvable(intermediate_var.1);
+            added_vars.push(intermediate_var);
+
             // The intermediate opcode is not full, but the opcode still has too many terms
-            if not_full && opcode.linear_combinations.len() > self.width {
+            if not_full && remaining_terms > self.width {
                 unreachable!("Could not reduce the expression");
             }
         }
+
+        opcode.linear_combinations = opcode
+            .linear_combinations
+            .into_iter()
+            .zip(is_sliced)
+            .filter_map(|(term, is_sliced)| (!is_sliced).then_some(term))
+            .collect();
 
         // Add back the intermediate variables to
         // keep consistency with the original equation.
@@ -756,14 +772,107 @@ mod tests {
         assert_eq!(result.linear_combinations.len(), 6);
     }
 
+    /// Transforms `opcode` with the given width, with every witness solvable except `unsolvable`,
+    /// and renders the intermediate variables it creates followed by the transformed opcode.
+    fn transform_and_render(
+        width: usize,
+        opcode: Expression<FieldElement>,
+        unsolvable: &[Witness],
+    ) -> String {
+        let mut intermediate_variables = IndexMap::new();
+        let mut num_witness = 100u32;
+        let mut optimizer = CSatTransformer::new(width);
+        for witness in 0..num_witness {
+            let witness = Witness(witness);
+            if !unsolvable.contains(&witness) {
+                optimizer.mark_solvable(witness);
+            }
+        }
+        let opcode = optimizer.transform(opcode, &mut intermediate_variables, &mut num_witness);
+        let mut lines: Vec<String> = intermediate_variables
+            .iter()
+            .map(|(expr, (norm, witness))| format!("{witness} = ({expr}) * {norm}"))
+            .collect();
+        lines.push(format!("{opcode} = 0"));
+        lines.join("\n")
+    }
+
+    #[test]
+    fn partial_opcode_scan_slices_solvable_linear_terms_in_order() {
+        // 14 linear terms, two of which are unsolvable and must stay in the final opcode.
+        let linear_combinations = (0..14).map(|i| (FieldElement::one(), Witness(i))).collect();
+        let opcode =
+            Expression { mul_terms: vec![], linear_combinations, q_c: FieldElement::one() };
+        let rendered = transform_and_render(4, opcode, &[Witness(2), Witness(7)]);
+        insta::assert_snapshot!(rendered, @r"
+        w100 = (w0 + w1 + w3) * 1
+        w101 = (w4 + w5 + w6) * 1
+        w102 = (w8 + w9 + w10) * 1
+        w103 = (w11 + w12 + w13) * 1
+        w104 = (w100 + w101 + w102) * 1
+        w2 + w7 + w103 + w104 + 1 = 0
+        ");
+    }
+
+    #[test]
+    fn partial_opcode_scan_hoists_solvable_mul_terms_before_slicing() {
+        // The first multiplication has an unsolvable operand, so it stays in the opcode; the
+        // other one is hoisted into an intermediate variable before the fan-in is sliced.
+        let linear_combinations = (10..19).map(|i| (FieldElement::one(), Witness(i))).collect();
+        let opcode = Expression {
+            mul_terms: vec![
+                (FieldElement::from(2u128), Witness(0), Witness(1)),
+                (FieldElement::from(3u128), Witness(3), Witness(4)),
+            ],
+            linear_combinations,
+            q_c: FieldElement::zero(),
+        };
+        let rendered = transform_and_render(4, opcode, &[Witness(1), Witness(12)]);
+        insta::assert_snapshot!(rendered, @r"
+        w100 = (w3*w4) * 3
+        w101 = (w10 + w11 + w13) * 1
+        w102 = (w14 + w15 + w16) * 1
+        w103 = (w17 + w18 + w100) * 1
+        2*w0*w1 + w12 + w101 + w102 + w103 = 0
+        ");
+    }
+
+    #[test]
+    fn partial_opcode_scan_reuses_existing_intermediate_variables() {
+        // Both opcodes start with the same solvable terms, so the second one reuses the
+        // intermediate variables created for the first one.
+        let mut intermediate_variables = IndexMap::new();
+        let mut num_witness = 100u32;
+        let mut optimizer = CSatTransformer::new(4);
+        for witness in 0..10 {
+            optimizer.mark_solvable(Witness(witness));
+        }
+        let first = Expression::from_str("w0 + w1 + w2 + w3 + w4 + w5 + w6 - w20").unwrap();
+        let second = Expression::from_str("2*w0 + 2*w1 + 2*w2 + w3 + w4 + w8 + w9 - w21").unwrap();
+        let first = optimizer.transform(first, &mut intermediate_variables, &mut num_witness);
+        let second = optimizer.transform(second, &mut intermediate_variables, &mut num_witness);
+        let mut lines: Vec<String> = intermediate_variables
+            .iter()
+            .map(|(expr, (norm, witness))| format!("{witness} = ({expr}) * {norm}"))
+            .collect();
+        lines.push(format!("{first} = 0"));
+        lines.push(format!("{second} = 0"));
+        insta::assert_snapshot!(lines.join("\n"), @r"
+        w100 = (w0 + w1 + w2) * 1
+        w101 = (w3 + w4 + w5) * 1
+        w102 = (w3 + w4 + w8) * 1
+        w6 - w20 + w100 + w101 = 0
+        w9 - w21 + 2*w100 + w102 = 0
+        ");
+    }
+
     #[test]
     #[should_panic(expected = "Could not reduce the expression")]
     fn single_solvable_term_in_intermediate_opcode_is_preserved() {
-        // Test the case when len() is 1 in the line: 'if intermediate_opcode.linear_combinations.len() > 1 {'
         // Setup: width is 3, 4 terms [a, b, c, d], only 'a' is solvable.
         //
-        // Because only 'a' is solvable, the intermediate_opcode will be [a], so its len is 1.
-        // In this case, 'a' should be added back to the opcode which makes it larger than the width and trigger the panic.
+        // Because only 'a' is solvable, the only slice that could be taken is [a], which cannot form
+        // an intermediate variable, so the opcode stays larger than the width and triggers the panic.
 
         let a = Witness(0); // solvable
         let b = Witness(1); // unsolvable
