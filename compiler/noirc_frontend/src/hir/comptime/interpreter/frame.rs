@@ -40,6 +40,8 @@ impl Frame {
 /// A call extends its caller's frame in place and records the caller's state of each type
 /// variable it changes, which is put back when the call returns. A call therefore costs only what
 /// it changes, even though the frame it inherits holds the bindings of every caller up the stack.
+/// Creating a closure is the exception: it copies the whole current frame (see
+/// [`FrameStack::snapshot`]), and a call to the closure applies that copy over the caller's frame.
 #[derive(Debug, Default)]
 pub(crate) struct FrameStack {
     frame: Frame,
@@ -85,10 +87,19 @@ impl FrameStack {
 
     /// Enters a call made from the current frame to a closure created in `created_in`, whose
     /// bindings take precedence.
+    ///
+    /// `created_in` holds the bindings of every caller up the stack where the closure was
+    /// created, so only the variables whose state differs from the current frame's are set. A
+    /// closure called in the frame that created it changes nothing.
     pub(crate) fn enter_closure(&mut self, created_in: &Frame) {
         self.saved.push(HashMap::default());
         for (var_id, binding) in &created_in.bindings {
             let runtime_solve = created_in.runtime_solves.contains(var_id);
+            if self.frame.bindings.get(var_id) == Some(binding)
+                && self.frame.runtime_solves.contains(var_id) == runtime_solve
+            {
+                continue;
+            }
             self.set(*var_id, Some(binding.clone()), runtime_solve);
         }
     }
@@ -290,6 +301,41 @@ mod tests {
         let caller = frames.snapshot();
         frames.enter_closure(&created_in);
         assert_eq!(frames.snapshot(), created_in);
+        assert!(frames.exit(&[]).is_empty());
+        assert_eq!(frames.snapshot(), caller);
+    }
+
+    #[test]
+    fn a_closure_called_in_its_creation_frame_saves_nothing() {
+        let mut frames = FrameStack::default();
+        frames.enter_call(&binding(0, Type::Bool));
+        frames.solve(binding(1, Type::Bool));
+        let created_in = frames.snapshot();
+
+        frames.enter_closure(&created_in);
+        assert_eq!(frames.saved.last().map(|saved| saved.len()), Some(0));
+        assert!(frames.exit(&[]).is_empty());
+        assert_eq!(frames.snapshot(), created_in);
+    }
+
+    #[test]
+    fn a_closure_call_saves_and_restores_only_what_differs_from_the_caller() {
+        let mut frames = FrameStack::default();
+        frames.enter_call(&binding(0, Type::Bool));
+        frames.solve(binding(1, Type::Bool));
+        frames.solve(binding(2, Type::Unit));
+        let created_in = frames.snapshot();
+
+        // Variable 0 is unchanged, variable 1 is bound differently, and variable 2 is the same
+        // type but a generic rather than a solve.
+        frames.solve(binding(1, Type::FieldElement));
+        frames.enter_call(&binding(2, Type::Unit));
+        let caller = frames.snapshot();
+
+        frames.enter_closure(&created_in);
+        assert_eq!(frames.saved.last().map(|saved| saved.len()), Some(2));
+        assert_eq!(frames.snapshot(), created_in);
+        frames.solve(binding(3, Type::Unit));
         assert!(frames.exit(&[]).is_empty());
         assert_eq!(frames.snapshot(), caller);
     }
