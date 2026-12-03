@@ -47,6 +47,7 @@ use noirc_errors::call_stack::CallStackId;
 
 use noirc_frontend::monomorphization::ast::Program;
 use noirc_frontend::{monomorphization::ast, shared::Visibility};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use ssa_gen::Ssa;
 use tracing::{Level, span};
 
@@ -645,19 +646,28 @@ pub fn combine_artifacts(
     // assembled artifact to take advantage of Brillig side-effect information.
     let brillig_side_effects = brillig_side_effects(&generated_brillig);
 
+    // Each ACIR function is optimized independently, so they are processed in parallel.
+    // `collect` on an indexed parallel iterator keeps the functions in their original order.
+    // The current span is entered on each worker thread so that the optimizer's tracing spans stay
+    // nested under it.
+    let span = tracing::Span::current();
     let functions: Vec<SsaCircuitArtifact> = generated_acirs
         .into_iter()
         .zip_eq(arg_size_and_visibilities)
+        .collect::<Vec<_>>()
+        .into_par_iter()
         .map(|(acir, arg_size_and_visibility)| {
-            convert_generated_acir_into_circuit(
-                acir,
-                arg_size_and_visibility,
-                &brillig_side_effects,
-                // TODO: get rid of these clones
-                debug_variables.clone(),
-                debug_functions.clone(),
-                debug_types.clone(),
-            )
+            span.in_scope(|| {
+                convert_generated_acir_into_circuit(
+                    acir,
+                    arg_size_and_visibility,
+                    &brillig_side_effects,
+                    // TODO: get rid of these clones
+                    debug_variables.clone(),
+                    debug_functions.clone(),
+                    debug_types.clone(),
+                )
+            })
         })
         .collect();
 
