@@ -392,3 +392,144 @@ fn lists_impls_matching_an_ambiguous_object_type_in_declaration_order() {
     Multiple trait impls match the object type `u32` | Candidate 1: `_: Describe` | Candidate 2: `u32: Describe`
     ");
 }
+
+/// Inside a generic function the object type `T` is an unbound named generic, which unifies only
+/// with itself: the bound `T: Describe` is the impl found for it. A call with a concrete type
+/// finds that type's impl. The calls run at comptime, so that the impl picked is checked as well.
+#[test]
+fn finds_the_bound_of_a_generic_object_type_among_impls_for_concrete_types() {
+    let src = r#"
+    pub trait Describe {
+        fn describe(self) -> u32;
+    }
+
+    pub struct A {}
+
+    impl Describe for A {
+        fn describe(_self: Self) -> u32 { 1 }
+    }
+    impl Describe for u8 {
+        fn describe(_self: Self) -> u32 { 2 }
+    }
+    impl Describe for u32 {
+        fn describe(_self: Self) -> u32 { 3 }
+    }
+
+    fn f<T: Describe>(x: T) -> u32 {
+        x.describe()
+    }
+
+    fn main() {
+        comptime {
+            assert_eq(f(A {}), 1);
+            assert_eq(f(7 as u8), 2);
+            assert_eq(f(7 as u32), 3);
+        }
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+/// `Wrapper<T>: Describe` holds through an impl whose where-clause asks for `T: Describe`, which
+/// the bound of the generic object type `T` satisfies.
+#[test]
+fn where_clause_on_a_generic_object_type_is_met_by_its_bound() {
+    let src = r#"
+    pub trait Describe {
+        fn describe(self) -> u32;
+    }
+
+    pub struct A {}
+    pub struct Wrapper<T> { pub inner: T }
+
+    impl Describe for A {
+        fn describe(_self: Self) -> u32 { 1 }
+    }
+    impl Describe for u8 {
+        fn describe(_self: Self) -> u32 { 2 }
+    }
+    impl<T: Describe> Describe for Wrapper<T> {
+        fn describe(self) -> u32 { 10 + self.inner.describe() }
+    }
+
+    fn f<T: Describe>(x: T) -> u32 {
+        Wrapper { inner: x }.describe()
+    }
+
+    fn main() {
+        comptime {
+            assert_eq(f(A {}), 11);
+            assert_eq(f(7 as u8), 12);
+        }
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+/// A generic object type `U` bounded by `Marker` finds the impl for a bare generic whose
+/// where-clause asks for `Marker`, alongside impls for concrete types. The trait method is called
+/// by its path, which looks up the impls of the trait rather than the bounds on `U`.
+#[test]
+fn finds_an_impl_for_a_bare_generic_for_a_generic_object_type() {
+    let src = r#"
+    pub trait Marker {}
+    pub trait Describe {
+        fn describe(self) -> u32;
+    }
+
+    pub struct A {}
+    pub struct B {}
+
+    impl Marker for B {}
+
+    impl Describe for A {
+        fn describe(_self: Self) -> u32 { 1 }
+    }
+    impl<T> Describe for T where T: Marker {
+        fn describe(_self: Self) -> u32 { 2 }
+    }
+
+    fn f<U: Marker>(x: U) -> u32 {
+        Describe::describe(x)
+    }
+
+    fn main() {
+        comptime {
+            assert_eq(A {}.describe(), 1);
+            assert_eq(f(B {}), 2);
+        }
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+/// An unbound generic object type without the bound matches none of the impls for concrete types,
+/// so the trait method called on it has no impl.
+#[test]
+fn generic_object_type_without_the_bound_has_no_impl() {
+    let src = r#"
+    pub trait Describe {
+        fn describe(self) -> u32;
+    }
+
+    pub struct A {}
+
+    impl Describe for A {
+        fn describe(_self: Self) -> u32 { 1 }
+    }
+    impl Describe for u8 {
+        fn describe(_self: Self) -> u32 { 2 }
+    }
+
+    fn f<T>(x: T) -> u32 {
+        Describe::describe(x)
+        ^^^^^^^^^^^^^^^^^^ No matching impl found for `T: Describe`
+        ~~~~~~~~~~~~~~~~~~ No impl for `T: Describe`
+    }
+
+    fn main() {
+        let _ = f(A {});
+    }
+    "#;
+    check_errors(src);
+}
