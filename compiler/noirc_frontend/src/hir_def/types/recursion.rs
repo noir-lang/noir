@@ -259,9 +259,38 @@ impl Type {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Kind, Type, TypeVariable, TypeVariableId, node_interner::TypeAliasId};
+    use fm::FileId;
+    use noirc_arena::Arena;
+    use noirc_errors::{Location, Span};
+
+    use crate::{
+        Kind, Type, TypeVariable, TypeVariableId,
+        ast::{Ident, ItemVisibility},
+        graph::CrateId,
+        hir::def_map::LocalModuleId,
+        node_interner::{NodeInterner, TypeAliasId, TypeId},
+    };
 
     use super::TypeRecursionContext;
+
+    /// The id of a data type in the first module of a crate, whose raw index is the same as that
+    /// of `TypeAliasId(0)`.
+    fn first_data_type_id() -> TypeId {
+        let local_id = LocalModuleId::new(Arena::default().insert(()));
+        assert_eq!(local_id.as_index().to_string(), "0");
+        NodeInterner::default().new_type(
+            Ident::new("Foo".to_string(), Location::dummy()),
+            Span::default(),
+            Vec::new(),
+            Vec::new(),
+            ItemVisibility::Public,
+            false,
+            CrateId::Root(0),
+            local_id,
+            FileId::dummy(),
+            true,
+        )
+    }
 
     fn contains_vector(typ: &Type) -> bool {
         typ.contains_matching(|typ| matches!(typ, Type::Vector(_)))
@@ -337,11 +366,35 @@ mod tests {
         let mut first = root.clone();
         let mut second = root.clone();
         assert!(first.insert_alias(TypeAliasId(1), Vec::new()));
-        assert!(second.insert_alias(TypeAliasId(1), Vec::new()));
-        assert!(root.insert_alias(TypeAliasId(1), Vec::new()));
+        assert!(second.insert_alias(TypeAliasId(2), Vec::new()));
 
+        // Each sibling still sees the other's item as untracked.
+        assert!(first.clone().insert_alias(TypeAliasId(2), Vec::new()));
+        assert!(second.clone().insert_alias(TypeAliasId(1), Vec::new()));
+
+        // The original sees neither sibling's item.
+        assert!(root.clone().insert_alias(TypeAliasId(1), Vec::new()));
+        assert!(root.clone().insert_alias(TypeAliasId(2), Vec::new()));
+
+        // Each clone sees what was tracked before it was made, and what it tracked itself.
         assert!(!first.clone().insert_alias(TypeAliasId(0), Vec::new()));
         assert!(!first.clone().insert_alias(TypeAliasId(1), Vec::new()));
+        assert!(!second.clone().insert_alias(TypeAliasId(0), Vec::new()));
+        assert!(!second.clone().insert_alias(TypeAliasId(2), Vec::new()));
+    }
+
+    /// Data types and aliases are numbered separately, so the same raw index names two different
+    /// items depending on which kind it belongs to.
+    #[test]
+    fn tells_apart_a_data_type_and_an_alias_with_the_same_index() {
+        let data_type_id = first_data_type_id();
+
+        let mut context = TypeRecursionContext::default();
+        assert!(context.insert_data_type(data_type_id, vec![Type::FieldElement]));
+        assert!(context.insert_alias(TypeAliasId(0), vec![Type::FieldElement]));
+
+        assert!(!context.insert_data_type(data_type_id, vec![Type::FieldElement]));
+        assert!(!context.insert_alias(TypeAliasId(0), vec![Type::FieldElement]));
     }
 
     /// Generics are compared as types, so a type variable bound to a type is that type.
