@@ -3427,7 +3427,7 @@ mod tests {
             v10 = mul v7, v5
             v11 = add v9, v10
             v12 = array_set v1, index u32 2, value v11
-            v14 = array_get v12, index u32 3 -> u32
+            v14 = array_get v1, index u32 3 -> u32
             v15 = cast v0 as u32
             v16 = cast v2 as u32
             v18 = unchecked_mul v15, u32 7
