@@ -868,7 +868,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Could not reduce the expression")]
-    fn single_solvable_term_in_intermediate_opcode_is_preserved() {
+    fn single_solvable_term_cannot_reduce_the_expression() {
         // Setup: width is 3, 4 terms [a, b, c, d], only 'a' is solvable.
         //
         // Because only 'a' is solvable, the only slice that could be taken is [a], which cannot form

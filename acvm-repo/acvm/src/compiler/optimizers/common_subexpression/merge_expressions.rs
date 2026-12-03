@@ -57,12 +57,19 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
     ///   Plonk-ish backends. Although they have a limited width, they can potentially
     ///   handle expressions with large linear combinations using 'big-add' gates.
     /// - The CSAT pass should have been run prior to this one.
+    /// - `acir_opcode_positions` holds one entry per opcode of `circuit`.
     #[tracing::instrument(level = "trace", name = "merge_expressions", skip_all)]
     pub(crate) fn eliminate_intermediate_variable(
         &mut self,
         mut circuit: Circuit<F>,
         acir_opcode_positions: Vec<usize>,
     ) -> (Circuit<F>, Vec<usize>) {
+        assert_eq!(
+            circuit.opcodes.len(),
+            acir_opcode_positions.len(),
+            "merge_expressions: expected one ACIR opcode position per opcode"
+        );
+
         // Initialization
         self.modified_gates.clear();
         self.deleted_gates.clear();
@@ -464,6 +471,20 @@ mod tests {
         BLACKBOX::RANGE input: w3, bits: 8
         ");
         assert_eq!(new_positions, vec![10, 13, 14]);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected one ACIR opcode position per opcode")]
+    fn requires_one_opcode_position_per_opcode() {
+        let src = "
+        private parameters: [w0]
+        public parameters: []
+        return values: [w2]
+        ASSERT w1 = w0 + 1
+        ASSERT w2 = w1 + 2
+        ";
+        let circuit = Circuit::<FieldElement>::from_str(src).unwrap();
+        MergeExpressionsOptimizer::new().eliminate_intermediate_variable(circuit, vec![0; 3]);
     }
 
     #[test]
