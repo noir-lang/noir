@@ -454,7 +454,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             let old_function =
                 std::mem::replace(&mut this.current_function, closure.function_scope);
 
-            this.frame.enter_closure(closure.frame);
+            this.frame.enter_closure(&closure.frame);
 
             // The body can solve types after a value holding them was built (`[make!()]` types
             // the array before the macro call runs), so resolve the result under the closure's
@@ -1436,7 +1436,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             typ,
             function_scope: self.current_function,
             module_scope,
-            frame: self.frame.snapshot(),
+            frame: Arc::new(self.frame.snapshot()),
         };
         Ok(Value::Closure(Box::new(closure)))
     }

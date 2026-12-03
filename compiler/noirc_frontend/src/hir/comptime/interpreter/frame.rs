@@ -86,12 +86,11 @@ impl FrameStack {
 
     /// Enters a call made from the current frame to a closure created in `created_in`, whose
     /// bindings take precedence.
-    pub(crate) fn enter_closure(&mut self, created_in: Frame) {
+    pub(crate) fn enter_closure(&mut self, created_in: &Frame) {
         self.saved.push(HashMap::default());
-        let Frame { bindings, runtime_solves } = created_in;
-        for (var_id, binding) in bindings {
-            let runtime_solve = runtime_solves.contains(&var_id);
-            self.set(var_id, Some(binding), runtime_solve);
+        for (var_id, binding) in &created_in.bindings {
+            let runtime_solve = created_in.runtime_solves.contains(var_id);
+            self.set(*var_id, Some(binding.clone()), runtime_solve);
         }
     }
 
@@ -290,7 +289,7 @@ mod tests {
 
         frames.enter_call(&binding(0, Type::FieldElement));
         let caller = frames.snapshot();
-        frames.enter_closure(created_in.clone());
+        frames.enter_closure(&created_in);
         assert_eq!(frames.snapshot(), created_in);
         assert!(frames.exit(&[]).is_empty());
         assert_eq!(frames.snapshot(), caller);

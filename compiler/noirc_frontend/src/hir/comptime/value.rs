@@ -98,8 +98,9 @@ pub struct Closure {
     pub typ: Type,
     pub function_scope: Option<FuncId>,
     pub module_scope: ModuleId,
-    /// The interpreter's frame where the closure was created, whose types its body sees.
-    pub(crate) frame: Frame,
+    /// The interpreter's frame where the closure was created, whose types its body sees. It is
+    /// shared by every copy of the closure value.
+    pub(crate) frame: Arc<Frame>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Display)]
