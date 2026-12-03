@@ -47,6 +47,7 @@ use noirc_errors::call_stack::CallStackId;
 
 use noirc_frontend::monomorphization::ast::Program;
 use noirc_frontend::{monomorphization::ast, shared::Visibility};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use ssa_gen::Ssa;
 use tracing::{Level, span};
 
@@ -645,10 +646,13 @@ pub fn combine_artifacts(
     // assembled artifact to take advantage of Brillig side-effect information.
     let brillig_side_effects = brillig_side_effects(&generated_brillig);
 
-    let functions: Vec<SsaCircuitArtifact> = generated_acirs
-        .into_iter()
-        .zip_eq(arg_size_and_visibilities)
-        .map(|(acir, arg_size_and_visibility)| {
+    // Each ACIR function is optimized independently, so they are processed in parallel.
+    // `collect` on an indexed parallel iterator keeps the functions in their original order.
+    // The current span is entered on each worker thread so that the optimizer's tracing spans stay
+    // nested under it.
+    let span = tracing::Span::current();
+    let convert = |(acir, arg_size_and_visibility): (GeneratedAcir<FieldElement>, &Vec<_>)| {
+        span.in_scope(|| {
             convert_generated_acir_into_circuit(
                 acir,
                 arg_size_and_visibility,
@@ -659,7 +663,15 @@ pub fn combine_artifacts(
                 debug_types.clone(),
             )
         })
-        .collect();
+    };
+    let functions: Vec<_> = generated_acirs.into_iter().zip_eq(arg_size_and_visibilities).collect();
+    // A single function is optimized on the current thread, as handing it to the thread pool would
+    // only add overhead.
+    let functions: Vec<SsaCircuitArtifact> = if functions.len() > 1 {
+        functions.into_par_iter().map(convert).collect()
+    } else {
+        functions.into_iter().map(convert).collect()
+    };
 
     let error_types = error_types
         .into_iter()

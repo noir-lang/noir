@@ -296,3 +296,41 @@ fn call_with_expression_predicate() {
     8: stop @[@20; @21]
     ");
 }
+
+/// Each ACIR function is optimized independently; the optimized functions must keep the order in
+/// which they were generated, as `Call` opcodes refer to functions by their index.
+#[test]
+fn optimized_functions_keep_their_order() {
+    const NUM_FUNCTIONS: usize = 32;
+    let calls: String = (1..=NUM_FUNCTIONS)
+        .map(|i| format!("        v{} = call f{i}(v0) -> Field\n", i + 1))
+        .collect();
+    let functions: String = (1..=NUM_FUNCTIONS)
+        .map(|i| {
+            format!(
+                "
+    acir(fold) fn foo_{i} f{i} {{
+      b0(v0: Field):
+        v1 = add v0, Field {i}
+        return v1
+    }}"
+            )
+        })
+        .collect();
+    let src = format!(
+        "
+    acir(inline) fn main f0 {{
+      b0(v0: Field):
+{calls}        return
+    }}{functions}
+    "
+    );
+
+    let program = ssa_to_acir_program(&src);
+    let names: Vec<String> =
+        program.functions.iter().map(|function| function.function_name.clone()).collect();
+    let expected: Vec<String> = std::iter::once("main".to_string())
+        .chain((1..=NUM_FUNCTIONS).map(|i| format!("foo_{i}")))
+        .collect();
+    assert_eq!(names, expected);
+}
