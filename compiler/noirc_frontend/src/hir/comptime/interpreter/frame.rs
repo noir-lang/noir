@@ -38,9 +38,8 @@ impl Frame {
 /// into the frame of each caller.
 ///
 /// A call extends its caller's frame in place and records the caller's state of each type
-/// variable it changes, which is put back when the call returns. A call therefore costs what it
-/// changes rather than the size of the frame it inherits, which holds the bindings of every caller
-/// up the stack.
+/// variable it changes, which is put back when the call returns. A call therefore costs only what
+/// it changes, even though the frame it inherits holds the bindings of every caller up the stack.
 #[derive(Debug, Default)]
 pub(crate) struct FrameStack {
     frame: Frame,
