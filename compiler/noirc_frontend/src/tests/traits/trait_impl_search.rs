@@ -134,6 +134,45 @@ fn finds_an_impl_on_a_type_alias_for_the_aliased_type() {
 }
 
 #[test]
+fn finds_an_impl_for_an_object_type_written_as_an_alias() {
+    let src = r#"
+    pub trait Describe {
+        fn describe(self) -> u32;
+    }
+
+    pub struct A {}
+    pub struct B {}
+    type AliasOfA = A;
+    type Pair<T> = (T, T);
+
+    impl Describe for B {
+        fn describe(_self: Self) -> u32 { 1 }
+    }
+    impl Describe for A {
+        fn describe(_self: Self) -> u32 { 2 }
+    }
+    impl Describe for (u8, u8) {
+        fn describe(_self: Self) -> u32 { 3 }
+    }
+
+    fn describe<T: Describe>(x: T) -> u32 {
+        x.describe()
+    }
+
+    fn main() {
+        let a: AliasOfA = A {};
+        assert_eq(a.describe(), 2);
+        assert_eq(describe(a), 2);
+        let p: Pair<u8> = (1, 2);
+        assert_eq(p.describe(), 3);
+        assert_eq(describe(p), 3);
+        assert_eq(describe(B {}), 1);
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+#[test]
 fn integer_literal_of_unknown_type_finds_the_only_integer_impl() {
     let src = r#"
     pub trait Describe {

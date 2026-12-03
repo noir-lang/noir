@@ -5,14 +5,17 @@ use rustc_hash::FxHashMap as HashMap;
 use std::collections::HashSet;
 
 use crate::{
-    GenericTypeVars, Shared, Type, TypeBinding, TypeBindings, TypeVariable,
+    GenericTypeVars, NamedGeneric, QuotedType, Shared, Type, TypeBinding, TypeBindings,
+    TypeVariable, TypeVariableId,
+    ast::IntegerBitSize,
     graph::CrateId,
     hir::{
         def_collector::dc_crate::CompilationError,
         type_check::{TypeCheckError, generics::TraitGenerics},
     },
     hir_def::traits::{Impl, NamedType, ResolvedTraitBound, TraitConstraint, TraitImpl},
-    node_interner::{ImplId, ImplSearchErrorKind, TraitId, TraitImplId, TraitImplKind},
+    node_interner::{ImplId, ImplSearchErrorKind, TraitId, TraitImplId, TraitImplKind, TypeId},
+    shared::Signedness,
 };
 
 use super::NodeInterner;
@@ -701,6 +704,8 @@ impl NodeInterner {
         let assumed_impls = self.assumed_trait_implementations.get(&trait_id);
         let impls = impls.iter().chain(assumed_impls.into_iter().flatten());
 
+        let object_head = TypeHead::of_object_type(&object_type);
+
         let mut matching_impls = Vec::new();
         let mut where_clause_error = None;
         let mut where_clause_undecided = false;
@@ -716,6 +721,14 @@ impl NodeInterner {
                 }
             };
             if skip {
+                continue;
+            }
+            // An impl whose head differs from the object type's can't match it. Skipping it keeps
+            // the order of the impls that are tried.
+            if let (Some(object_head), Some(impl_head)) =
+                (object_head, TypeHead::of_impl_type(existing_object_type))
+                && object_head != impl_head
+            {
                 continue;
             }
 
@@ -1051,4 +1064,85 @@ fn mentions_generic_parameter(typ: &Type) -> bool {
         !found
     });
     found
+}
+
+/// The outermost type constructor of a type, which two types share whenever they unify. Comparing
+/// heads rules out most impls of a trait for an object type without instantiating them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TypeHead {
+    Field,
+    Integer(Signedness, IntegerBitSize),
+    Bool,
+    Unit,
+    String,
+    FmtString,
+    Array,
+    Vector,
+    Tuple(usize),
+    DataType(TypeId),
+    Function {
+        arity: usize,
+        unconstrained: bool,
+    },
+    Reference {
+        mutable: bool,
+    },
+    Quoted(QuotedType),
+    /// An unbound named generic, which unifies with no other type with a head.
+    NamedGeneric(TypeVariableId),
+}
+
+impl TypeHead {
+    /// The head of an object type searched for, following the bindings of its type variables and
+    /// named generics. `None` if any type may unify with it: it is an unbound type variable, or
+    /// its head is only known after expanding an alias or evaluating it.
+    fn of_object_type(typ: &Type) -> Option<TypeHead> {
+        match typ {
+            Type::TypeVariable(var) => match var.binding() {
+                TypeBinding::Bound(typ) => Self::of_object_type(typ),
+                TypeBinding::Unbound(..) => None,
+            },
+            Type::NamedGeneric(NamedGeneric { type_var, .. }) => match type_var.binding() {
+                TypeBinding::Bound(typ) => Self::of_object_type(typ),
+                TypeBinding::Unbound(..) => Some(TypeHead::NamedGeneric(type_var.id())),
+            },
+            other => Self::of_constructor(other),
+        }
+    }
+
+    /// The head of the type an impl entry is for. `None` if it is a type variable or a named
+    /// generic, which instantiating the impl may replace with any type, or its head is only known
+    /// after expanding an alias or evaluating it.
+    fn of_impl_type(typ: &Type) -> Option<TypeHead> {
+        Self::of_constructor(typ.as_monotype())
+    }
+
+    fn of_constructor(typ: &Type) -> Option<TypeHead> {
+        Some(match typ {
+            Type::FieldElement => TypeHead::Field,
+            Type::Integer(signedness, bit_size) => TypeHead::Integer(*signedness, *bit_size),
+            Type::Bool => TypeHead::Bool,
+            Type::Unit => TypeHead::Unit,
+            Type::String(_) => TypeHead::String,
+            Type::FmtString(..) => TypeHead::FmtString,
+            Type::Array(..) => TypeHead::Array,
+            Type::Vector(_) => TypeHead::Vector,
+            Type::Tuple(elements) => TypeHead::Tuple(elements.len()),
+            Type::DataType(def, _) => TypeHead::DataType(def.borrow().id),
+            Type::Function(params, _, _, unconstrained) => {
+                TypeHead::Function { arity: params.len(), unconstrained: *unconstrained }
+            }
+            Type::Reference(_, mutable) => TypeHead::Reference { mutable: *mutable },
+            Type::Quoted(quoted) => TypeHead::Quoted(*quoted),
+            Type::Alias(..)
+            | Type::TypeVariable(_)
+            | Type::NamedGeneric(_)
+            | Type::TraitAsType(..)
+            | Type::CheckedCast { .. }
+            | Type::Forall(..)
+            | Type::Constant(_)
+            | Type::InfixExpr(..)
+            | Type::Error => return None,
+        })
+    }
 }
