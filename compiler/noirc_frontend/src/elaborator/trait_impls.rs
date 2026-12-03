@@ -619,8 +619,17 @@ impl Elaborator<'_> {
         let mut associated_types = Vec::new();
         for (name, typ, expr) in trait_impl.associated_constants.drain(..) {
             let wildcard_allowed = WildcardAllowed::No(WildcardDisallowedContext::AssociatedType);
-            let resolved_type =
-                typ.map_or(Type::Error, |typ| self.resolve_type(typ, wildcard_allowed));
+            let resolved_type = typ.map_or(Type::Error, |typ| {
+                let location = typ.location;
+                let typ = self.resolve_type(typ, wildcard_allowed);
+                // Kind unification relies on a numeric kind's type being `Field` or an integer.
+                if typ.is_field() || typ.is_integer() || matches!(typ, Type::Error) {
+                    typ
+                } else {
+                    self.push_err(ResolverError::AssociatedConstantsMustBeNumeric { location });
+                    Type::Error
+                }
+            });
             let kind = Kind::numeric(resolved_type);
             let location = expr.location;
             let typ = match UnresolvedTypeExpression::from_expr(expr, location) {
