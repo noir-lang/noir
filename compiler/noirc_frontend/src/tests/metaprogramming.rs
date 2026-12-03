@@ -4274,3 +4274,60 @@ fn comptime_let_read_has_declared_unconstrained_fn_type() {
     "#;
     check_errors(src);
 }
+
+const FRESH_TYPE_VARIABLE_STDLIB: &str = r#"
+    #[builtin(fresh_type_variable)]
+    pub comptime fn fresh_type_variable() -> Type {}
+"#;
+
+#[test]
+fn fresh_type_variable_as_numeric_generic_type() {
+    let src = r#"
+    #[make_arr]
+    ~~~~~~~~~~~ While running this function attribute
+    pub comptime fn dummy() {}
+
+    comptime fn make_arr(_f: FunctionDefinition) -> Quoted {
+        let t = fresh_type_variable();
+        quote { pub fn arr<let N: $t>() -> [Field; N] { [0; N] } }
+                                   ^ N has a type of _. The only supported numeric generic types are integers and `Field`.
+                                   ~ Unsupported numeric generic type
+    }
+
+    fn main() {
+        let _ = arr::<3>();
+    }
+    "#;
+    check_errors_with_stdlib(src, [FRESH_TYPE_VARIABLE_STDLIB]);
+}
+
+#[test]
+fn fresh_type_variable_as_impl_associated_constant_type() {
+    let src = r#"
+    trait Tr {
+        let N: u32;
+    }
+
+    pub struct Foo {}
+
+    #[make_impl]
+    ~~~~~~~~~~~~ While running this function attribute
+    pub comptime fn dummy() {}
+
+    comptime fn make_impl(_f: FunctionDefinition) -> Quoted {
+        let t = fresh_type_variable();
+        quote { impl Tr for Foo { let N: $t = 3; } }
+                                          ^ Associated constants may only be a field or integer type
+                                          ~ Only numeric constants are allowed
+    }
+
+    fn get<T: Tr>() -> u32 {
+        T::N
+    }
+
+    fn main() {
+        let _ = get::<Foo>();
+    }
+    "#;
+    check_errors_with_stdlib(src, [FRESH_TYPE_VARIABLE_STDLIB]);
+}
