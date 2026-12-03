@@ -1,6 +1,6 @@
 //! Trait implementation collection, method matching, and coherence checking.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::{
     Kind, NamedGeneric, ResolvedGeneric, Shared, TypeBindings, TypeVariable,
@@ -743,7 +743,7 @@ impl Elaborator<'_> {
         error_location: &Location,
         bindings: &mut TypeBindings,
     ) {
-        for trait_constraint in constraints {
+        for mut trait_constraint in constraints {
             let Some(trait_constraint_trait) =
                 self.interner.try_get_trait(trait_constraint.trait_bound.trait_id)
             else {
@@ -755,7 +755,6 @@ impl Elaborator<'_> {
             };
             let trait_constraint_trait_name = trait_constraint_trait.name.to_string();
 
-            let mut trait_constraint = trait_constraint.clone();
             trait_constraint.apply_bindings(bindings);
 
             let trait_constraint_type = trait_constraint.typ;
@@ -1172,7 +1171,7 @@ impl Elaborator<'_> {
             let new_generic_id = self.interner.next_type_variable_id();
             let type_var = TypeVariable::unbound(new_generic_id, kind.clone());
             let typ = type_var.into_named_generic(
-                &Rc::new(name.to_string()),
+                &Arc::new(name.to_string()),
                 trait_name.as_ref().map(|tn| (object.as_str(), tn.as_str())),
             );
             let typ = self.interner.push_quoted_type(typ);
@@ -1184,12 +1183,10 @@ impl Elaborator<'_> {
 
         let associated_types = vecmap(associated_types, |(name, typ, _kind)| (name, typ));
 
-        let (ordered_generics, named_generics) = trait_id
-            .map(|trait_id| {
-                // Check for missing generics & associated types for the trait being implemented
-                self.resolve_trait_args_from_trait_impl(trait_generics, trait_id, path_location)
-            })
-            .unwrap_or_default();
+        let (ordered_generics, named_generics) = trait_id.map_or_default(|trait_id| {
+            // Check for missing generics & associated types for the trait being implemented
+            self.resolve_trait_args_from_trait_impl(trait_generics, trait_id, path_location)
+        });
 
         let impl_id = trait_impl.impl_id.expect("impl_id should be set");
         self.interner.set_trait_generics_for_impl(impl_id, ordered_generics, named_generics);

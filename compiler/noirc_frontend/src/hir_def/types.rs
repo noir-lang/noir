@@ -1,9 +1,7 @@
 use std::{
     borrow::Cow,
-    cell::RefCell,
     collections::BTreeSet,
-    rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError},
 };
 
 use acvm::FieldElement;
@@ -103,7 +101,7 @@ pub enum Type {
     /// `impl Trait` when used in a type position.
     /// These are only matched based on the `TraitId`. The trait name parameter is only
     /// used for displaying error messages using the name of the trait.
-    TraitAsType(TraitId, Rc<String>, TraitGenerics),
+    TraitAsType(TraitId, Arc<String>, TraitGenerics),
 
     /// `NamedGenerics` are the 'T' or 'U' in a user-defined generic function
     /// like `fn foo<T, U>(...) {}`. Unlike `TypeVariables`, they cannot be bound over.
@@ -168,7 +166,7 @@ pub struct NamedGeneric {
     ///
     /// If this is an associated type, then it has the format `"<{object} as {trait}>::{name}"`
     /// to disambiguate from other generics in scope.
-    pub name: Rc<String>,
+    pub name: Arc<String>,
     /// Was this named generic implicitly added?
     ///
     /// We add implicit named generics for associated types which aren't specified in trait constraints.
@@ -188,15 +186,15 @@ impl NamedGeneric {
     pub fn new(
         type_var: TypeVariable,
         implicit: bool,
-        name: &Rc<String>,
+        name: &Arc<String>,
         as_trait: Option<(&str, &str)>,
         original_type_var_id: Option<TypeVariableId>,
     ) -> Self {
         let name = match as_trait {
             // TODO(#10858): The compiler rejects `trait Foo { fn foo_bar() -> <Self as Foo>::Bar; }` (unlike Rust),
             // so in order to be able to parse back expanded code, we have to format it as `Self::Bar`.
-            Some((object, _)) if object == SELF_TYPE_NAME => Rc::new(format!("{object}::{name}")),
-            Some((object, trait_name)) => Rc::new(format!("<{object} as {trait_name}>::{name}")),
+            Some((object, _)) if object == SELF_TYPE_NAME => Arc::new(format!("{object}::{name}")),
+            Some((object, trait_name)) => Arc::new(format!("<{object} as {trait_name}>::{name}")),
             None => name.clone(),
         };
         Self { type_var, name, implicit, original_type_var_id }
@@ -461,6 +459,54 @@ pub fn resolve_type_bindings(bindings: &mut TypeBindings) {
     }
 }
 
+/// Adds `var := typ` to the bindings a unification has not committed yet.
+///
+/// Unification keeps these bindings idempotent: no replacement mentions a type variable that the
+/// bindings replace. A single [`Type::substitute`] then resolves a type all the way through them,
+/// which the self-binding and occurs checks in `try_bind_to` and `try_bind_to_polymorphic_int`
+/// rely on: a check against a partly resolved type can bind a variable to itself through a chain,
+/// or replace a binding and lose the equality it records. So `typ` must already be substituted
+/// against `bindings`, and each replacement that mentions `var` is substituted with `typ`.
+fn insert_pending_binding(bindings: &mut TypeBindings, var: &TypeVariable, kind: Kind, typ: Type) {
+    let id = var.id();
+    assert!(
+        !bindings.contains_key(&id),
+        "type variable {id:?} already has a pending binding; binding it again to {typ:?} would lose an equality",
+    );
+    assert!(!typ.occurs(id), "pending binding of {id:?} to {typ:?} is cyclic");
+    assert!(
+        bindings.keys().all(|key| !typ.occurs(*key)),
+        "pending binding of {id:?} to {typ:?} mentions a type variable with a pending binding",
+    );
+
+    let new_binding = TypeBindings::from_iter([(id, (var.clone(), kind, typ))]);
+    for (_, _, replacement) in bindings.values_mut() {
+        if replacement.occurs(id) {
+            *replacement = replacement.substitute(&new_binding);
+        }
+    }
+    bindings.extend(new_binding);
+}
+
+/// Checks, in debug builds, that no replacement in `bindings` mentions a type variable that
+/// `bindings` replaces.
+///
+/// [`Type::substitute`] uses each replacement as it is, so it resolves a type all the way through
+/// `bindings` only when they are idempotent. Code that substitutes or commits bindings built by
+/// unification relies on that.
+pub(crate) fn debug_assert_bindings_idempotent(bindings: &TypeBindings) {
+    if cfg!(debug_assertions) {
+        for (id, (_, _, replacement)) in bindings {
+            for key in bindings.keys() {
+                assert!(
+                    !replacement.occurs(*key),
+                    "type bindings are not idempotent: the replacement {replacement:?} of {id:?} mentions {key:?}, which is also replaced",
+                );
+            }
+        }
+    }
+}
+
 /// Represents a struct or enum type in the type system. Each instance of this
 /// rust struct will be shared across all `Type::DataType` variants that represent
 /// the same struct or enum type.
@@ -539,7 +585,7 @@ pub type ResolvedGenerics = Vec<ResolvedGeneric>;
 /// its name, the type variable it binds, and where it was declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedGeneric {
-    pub name: Rc<String>,
+    pub name: Arc<String>,
     pub type_var: TypeVariable,
     pub location: Location,
 }
@@ -952,21 +998,42 @@ pub struct TraitAssociatedType {
 }
 
 /// A shared, mutable reference to some T.
-/// Wrapper is required for Hash impl of `RefCell`.
-#[derive(Debug, Eq, PartialOrd, Ord)]
-pub struct Shared<T>(Rc<RefCell<T>>);
+///
+/// Borrowing follows `RefCell`'s rules: any number of shared borrows or one mutable borrow at a
+/// time. Borrows never wait: a conflicting borrow panics, so a borrow bug shows up as a panic with
+/// a backtrace and a re-entrant read can never deadlock behind a queued writer. The value sits
+/// behind an `RwLock` so that `Shared<T>` is `Send + Sync` whenever `T` is.
+pub struct Shared<T>(Arc<RwLock<T>>);
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Shared").field(&*self.borrow()).finish()
+    }
+}
 
 impl<T: std::hash::Hash> std::hash::Hash for Shared<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.borrow().hash(state);
+        self.borrow().hash(state);
     }
 }
 
 impl<T: PartialEq> PartialEq for Shared<T> {
     fn eq(&self, other: &Self) -> bool {
-        let ref1 = self.0.borrow();
-        let ref2 = other.0.borrow();
-        *ref1 == *ref2
+        *self.borrow() == *other.borrow()
+    }
+}
+
+impl<T: Eq> Eq for Shared<T> {}
+
+impl<T: PartialOrd> PartialOrd for Shared<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.borrow().partial_cmp(&*other.borrow())
+    }
+}
+
+impl<T: Ord> Ord for Shared<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.borrow().cmp(&*other.borrow())
     }
 }
 
@@ -984,22 +1051,38 @@ impl<T> From<T> for Shared<T> {
 
 impl<T> Shared<T> {
     pub fn new(thing: T) -> Shared<T> {
-        Shared(Rc::new(RefCell::new(thing)))
+        Shared(Arc::new(RwLock::new(thing)))
     }
 
-    /// A pointer identifying the shared allocation itself, for identity comparisons.
-    /// Two `Shared` handles observe each other's mutations exactly when their
-    /// `as_ptr` results are equal (note that `PartialEq` compares contents instead).
-    pub fn as_ptr(&self) -> *const T {
-        self.0.as_ptr()
+    /// Borrow the value. Panics if it is currently mutably borrowed.
+    #[track_caller]
+    pub fn borrow(&self) -> RwLockReadGuard<'_, T> {
+        match self.0.try_read() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => panic!("Shared value already mutably borrowed"),
+        }
     }
 
-    pub fn borrow(&self) -> std::cell::Ref<T> {
-        self.0.borrow()
+    /// Mutably borrow the value. Panics if it is currently borrowed.
+    #[track_caller]
+    pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, T> {
+        match self.0.try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => panic!("Shared value already borrowed"),
+        }
     }
 
-    pub fn borrow_mut(&self) -> std::cell::RefMut<T> {
-        self.0.borrow_mut()
+    /// Takes the value, cloning it only if other handles to it remain.
+    pub(crate) fn unwrap_or_clone(self) -> T
+    where
+        T: Clone,
+    {
+        match Arc::try_unwrap(self.0) {
+            Ok(lock) => lock.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Err(arc) => Shared(arc).borrow().clone(),
+        }
     }
 }
 
@@ -1045,21 +1128,6 @@ struct BindingCell {
 }
 
 impl BindingCell {
-    // `clippy::arc_with_non_send_sync` fires because `BindingCell` holds a `Type`, and `Type` is
-    // not `Send + Sync` (it reaches `Rc`s and `RefCell`s through `Shared`). Allowing it is sound:
-    //
-    // - The lint is about wasted cost, not memory safety. `Arc<T>` is only `Send` or `Sync` when
-    //   `T: Send + Sync`, so the compiler derives `Arc<BindingCell>`, and with it `TypeVariable`
-    //   and `Type`, as neither. Any attempt to move or share one across threads is a compile
-    //   error, exactly as it would be with an `Rc`.
-    // - That guarantee cannot be overridden from within this crate: it is `#![forbid(unsafe_code)]`,
-    //   so there is no `unsafe impl Send`/`Sync` to make the auto traits lie.
-    // - The cell's own interior mutability is a `OnceLock`, which is thread-safe by itself. The
-    //   only thing keeping the cell off other threads is its `Type` payload, so it becomes
-    //   `Send + Sync` with no further change as soon as `Type` does.
-    //
-    // What the `Arc` costs over an `Rc` in the meantime is an atomic refcount on clone and drop.
-    #[allow(clippy::arc_with_non_send_sync)]
     fn new(unbound: TypeBinding, bound: OnceLock<TypeBinding>) -> Arc<Self> {
         Arc::new(BindingCell { unbound, bound })
     }
@@ -1247,7 +1315,7 @@ impl TypeVariable {
     /// to disambiguate from other generics in scope.
     pub(crate) fn into_named_generic(
         self,
-        name: &Rc<String>,
+        name: &Arc<String>,
         as_trait: Option<(&str, &str)>,
     ) -> Type {
         Type::NamedGeneric(NamedGeneric::new(self, false, name, as_trait, None))
@@ -1260,7 +1328,7 @@ impl TypeVariable {
     /// to disambiguate from other generics in scope.
     pub(crate) fn into_implicit_named_generic(
         self,
-        name: &Rc<String>,
+        name: &Arc<String>,
         as_trait: Option<(&str, &str)>,
         original_type_var_id: TypeVariableId,
     ) -> Type {
@@ -2176,11 +2244,11 @@ impl Type {
         let this = self.substitute(bindings).follow_bindings();
         match &this {
             Type::Integer(..) => {
-                bindings.insert(target_id, (var.clone(), Kind::Integer, this));
+                insert_pending_binding(bindings, var, Kind::Integer, this);
                 Ok(())
             }
             Type::FieldElement if !only_integer => {
-                bindings.insert(target_id, (var.clone(), Kind::IntegerOrField, this));
+                insert_pending_binding(bindings, var, Kind::IntegerOrField, this);
                 Ok(())
             }
             Type::TypeVariable(self_var) => {
@@ -2191,7 +2259,7 @@ impl Type {
                     }
                     // Avoid infinitely recursive bindings
                     TypeBinding::Unbound(id, _) if *id == target_id => Ok(()),
-                    TypeBinding::Unbound(new_target_id, Kind::IntegerOrField) => {
+                    TypeBinding::Unbound(_, Kind::IntegerOrField) => {
                         let type_var_kind = Kind::IntegerOrField;
                         if only_integer {
                             let var_clone = var.clone();
@@ -2199,29 +2267,30 @@ impl Type {
                             // Integer is more specific than IntegerOrField so we bind the type
                             // variable to Integer instead.
                             let clone = Type::TypeVariable(var_clone);
-                            bindings
-                                .insert(*new_target_id, (self_var.clone(), type_var_kind, clone));
+                            insert_pending_binding(bindings, self_var, type_var_kind, clone);
                         } else {
-                            bindings.insert(
-                                target_id,
-                                (var.clone(), Kind::IntegerOrField, this.clone()),
+                            insert_pending_binding(
+                                bindings,
+                                var,
+                                Kind::IntegerOrField,
+                                this.clone(),
                             );
                         }
                         Ok(())
                     }
-                    TypeBinding::Unbound(_new_target_id, Kind::Integer) => {
+                    TypeBinding::Unbound(_, Kind::Integer) => {
                         Kind::Integer.unify(&Kind::Integer)?;
-                        bindings.insert(target_id, (var.clone(), Kind::Integer, this.clone()));
+                        insert_pending_binding(bindings, var, Kind::Integer, this.clone());
                         Ok(())
                     }
-                    TypeBinding::Unbound(new_target_id, type_var_kind) => {
+                    TypeBinding::Unbound(_, type_var_kind) => {
                         let var_clone = var.clone();
                         // Bind to the most specific type variable kind
                         let clone_kind =
                             if only_integer { Kind::Integer } else { Kind::IntegerOrField };
                         clone_kind.unify(type_var_kind)?;
                         let clone = Type::TypeVariable(var_clone);
-                        bindings.insert(*new_target_id, (self_var.clone(), clone_kind, clone));
+                        insert_pending_binding(bindings, self_var, clone_kind, clone);
                         Ok(())
                     }
                 }
@@ -2266,7 +2335,8 @@ impl Type {
         if this.occurs(target_id) {
             Err(UnificationError)
         } else {
-            bindings.insert(target_id, (var.clone(), this.kind().into_owned(), this));
+            let kind = this.kind().into_owned();
+            insert_pending_binding(bindings, var, kind, this);
             Ok(())
         }
     }
@@ -2288,6 +2358,7 @@ impl Type {
     /// that. A pass reading an already-elaborated program applies bindings with
     /// [`Type::substitute`] instead.
     pub fn apply_type_bindings(bindings: TypeBindings) {
+        debug_assert_bindings_idempotent(&bindings);
         for (type_variable, _kind, binding) in bindings.into_values() {
             type_variable.bind(binding);
         }
@@ -2571,9 +2642,9 @@ impl Type {
     /// Like [`Self::substitute`], but also substitutes inside each replacement, so a type variable
     /// mapped to another one mapped to `Field` gives `Field`.
     ///
-    /// Unification's occurs check doesn't look through `type_bindings`, so they can hold a cycle
-    /// (`?A -> W<?A>`). The substitution then stops after one pass more than there are
-    /// bindings, with a type variable left inside.
+    /// Bindings built by unification are idempotent, so for them this gives the same result as
+    /// [`Self::substitute`]. It stops after one pass more than there are bindings, so it also ends
+    /// on bindings that hold a cycle (`?A -> W<?A>`), with a type variable left inside.
     pub fn substitute_fully(&self, type_bindings: &TypeBindings) -> Type {
         let mut typ = self.clone();
         for _ in 0..=type_bindings.len() {
@@ -3451,6 +3522,24 @@ mod tests {
         Type::TypeVariable(type_var).substitute(&bindings);
     }
 
+    /// Unifying `(n, bool)` with `(3, Field)` fails, so it must leave no binding behind. Binding
+    /// the numeric generic `n` to `3` unifies their kinds, and with `n`'s kind over an unbound
+    /// type variable that would bind it. Kinds are unified in the middle of the outer unification,
+    /// whose bindings are dropped when it fails, so kind unification must not commit anything.
+    /// A numeric kind's type is `Field` or an integer type, so a numeric kind that would need a
+    /// binding is rejected.
+    #[test]
+    #[should_panic(expected = "unifying numeric kinds needs no type bindings")]
+    fn failed_unification_leaves_no_numeric_kind_binding() {
+        let kind_type = TypeVariable::unbound(TypeVariableId(0), Kind::Normal);
+        let kind = Kind::numeric(Type::TypeVariable(kind_type));
+        let n = Type::TypeVariable(TypeVariable::unbound(TypeVariableId(1), kind));
+
+        let lhs = Type::Tuple(vec![n, Type::Bool]);
+        let rhs = Type::Tuple(vec![Type::constant_u32(3), Type::FieldElement]);
+        let _ = lhs.unify(&rhs);
+    }
+
     /// `Type::eq` unwraps a `CheckedCast` and compares its `to` type, so any type that is equal to
     /// a `CheckedCast` must also hash the same as it. Monomorphization keys its function cache on
     /// `Type`, so a mismatch here silently duplicates instantiations.
@@ -3521,7 +3610,13 @@ mod tests {
 
         let unbound = TypeVariable::unbound(TypeVariableId(0), Kind::Normal);
         let named = |var: TypeVariable| {
-            Type::NamedGeneric(NamedGeneric::new(var, false, &Rc::new("T".to_string()), None, None))
+            Type::NamedGeneric(NamedGeneric::new(
+                var,
+                false,
+                &Arc::new("T".to_string()),
+                None,
+                None,
+            ))
         };
         let bound = |id, typ| Type::TypeVariable(TypeVariable::bound(TypeVariableId(id), typ));
 
@@ -3690,7 +3785,7 @@ mod tests {
         // gives both of the associated constants it desugars the name `<T as Tr>::N`. They are
         // separate unknowns, and equality (and so hashing) must go by type variable instead,
         // or the arithmetic simplifier cancels one against the other.
-        let name = Rc::new("N".to_owned());
+        let name = Arc::new("N".to_owned());
         let as_trait = Some(("T", "Tr"));
         let associated_constant = TypeVariableId(0);
 
@@ -3712,5 +3807,47 @@ mod tests {
         map.insert(first, "a::Tr");
         map.insert(second, "b::Tr");
         assert_eq!(map.len(), 2);
+    }
+
+    fn unbound_var(id: usize, kind: Kind) -> Type {
+        Type::TypeVariable(TypeVariable::unbound(TypeVariableId(id), kind))
+    }
+
+    /// Unifying `(b, c, a)` with `(a, b, c)` makes `a`, `b` and `c` the same type, whichever side
+    /// the rotation is on.
+    #[test_case::test_case(Kind::Normal, false ; "normal")]
+    #[test_case::test_case(Kind::Normal, true ; "normal_mirrored")]
+    #[test_case::test_case(Kind::IntegerOrField, false ; "integer_or_field")]
+    #[test_case::test_case(Kind::IntegerOrField, true ; "integer_or_field_mirrored")]
+    fn unifying_type_variables_in_rotation_makes_them_one_type(kind: Kind, mirrored: bool) {
+        let [a, b, c] = [0, 1, 2].map(|id| unbound_var(id, kind.clone()));
+        let rotated = Type::Tuple(vec![b.clone(), c.clone(), a.clone()]);
+        let in_order = Type::Tuple(vec![a.clone(), b.clone(), c.clone()]);
+        let (lhs, rhs) = if mirrored { (in_order, rotated) } else { (rotated, in_order) };
+
+        assert!(lhs.unify(&rhs).is_ok(), "{lhs:?} does not unify with {rhs:?}");
+
+        assert!(a.unify(&Type::FieldElement).is_ok());
+        assert_eq!(b.follow_bindings(), Type::FieldElement);
+        assert_eq!(c.follow_bindings(), Type::FieldElement);
+    }
+
+    /// Unifying `(p, q, t)` with `(q, r, p)` makes `p`, `q`, `r` and the numeric `t` one type, so
+    /// `q` and `r` cannot afterwards be given different types.
+    #[test_case::test_case(false ; "in_order")]
+    #[test_case::test_case(true ; "mirrored")]
+    fn unifying_a_rotation_with_a_numeric_variable_keeps_every_equality(mirrored: bool) {
+        let [p, q, r] = [0, 1, 2].map(|id| unbound_var(id, Kind::Normal));
+        let t = unbound_var(3, Kind::IntegerOrField);
+        let lhs = Type::Tuple(vec![p.clone(), q.clone(), t]);
+        let rhs = Type::Tuple(vec![q.clone(), r.clone(), p]);
+        let (lhs, rhs) = if mirrored { (rhs, lhs) } else { (lhs, rhs) };
+
+        assert!(lhs.unify(&rhs).is_ok(), "{lhs:?} does not unify with {rhs:?}");
+
+        let u8 = Type::Integer(Signedness::Unsigned, IntegerBitSize::Eight);
+        assert!(r.unify(&u8).is_ok());
+        assert_eq!(q.follow_bindings(), u8);
+        assert!(q.unify(&Type::FieldElement).is_err());
     }
 }

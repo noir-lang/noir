@@ -224,7 +224,7 @@ fn collect_dependencies(
 
         if crate_id.is_stdlib() {
             let stdlib_toml: PackageConfig = toml::from_str(&stdlib_nargo_toml_source()).unwrap();
-            version = stdlib_toml.package.version.clone();
+            version = stdlib_toml.package.version;
         }
 
         let krate = Crate { name, version, root_module: module, root_file: root_file.clone() };

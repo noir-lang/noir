@@ -2,16 +2,8 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-const GIT_COMMIT: &&str = &"GIT_COMMIT";
 
 fn main() -> Result<(), String> {
-    // Only use build_data if the environment variable isn't set.
-    if std::env::var(GIT_COMMIT).is_err() {
-        build_data::set_GIT_COMMIT()?;
-        build_data::set_GIT_DIRTY()?;
-        build_data::no_debug_rebuilds()?;
-    }
-
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let destination = Path::new(&out_dir).join("debug.rs");
     let mut test_file = File::create(destination).unwrap();
@@ -103,8 +95,7 @@ fn generate_test_runner_debugger_tests(test_file: &mut File, test_data_dir: &Pat
         let test_dir = &test_dir.path();
 
         let file_name = test_dir.join("src").join("main.nr");
-        let buf_reader =
-            BufReader::new(File::open(file_name.clone()).expect("Could not open file"));
+        let buf_reader = BufReader::new(File::open(file_name).expect("Could not open file"));
         let lines = buf_reader.lines();
         let test_names: Vec<String> = lines
             .filter_map(|line_res| {

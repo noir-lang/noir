@@ -1,6 +1,6 @@
 use core::str;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::vec;
 
 use acvm::{AcirField, FieldElement};
@@ -696,7 +696,7 @@ impl ModCollector<'_> {
                             context.def_interner.push_definition_type(definition_id, typ);
 
                             associated_constant_ids.insert(name.to_string(), definition_id);
-                            let name = Rc::new(name.to_string());
+                            let name = Arc::new(name.to_string());
                             associated_types.push(ResolvedGeneric { name, type_var, location });
                         }
                     }
@@ -716,7 +716,7 @@ impl ModCollector<'_> {
                         } else {
                             let type_variable_id = context.def_interner.next_type_variable_id();
                             associated_types.push(ResolvedGeneric {
-                                name: Rc::new(name.to_string()),
+                                name: Arc::new(name.to_string()),
                                 type_var: TypeVariable::unbound(type_variable_id, Kind::Normal),
                                 location: name.location(),
                             });
@@ -1619,6 +1619,19 @@ pub(crate) fn collect_trait_impl_items(
                 // Eventually when we find out what trait is this impl for we'll set it
                 // to the trait's visibility.
                 impl_method.def.visibility = ItemVisibility::Private;
+
+                // Deprecation belongs to the trait method, which every impl has to provide for as
+                // long as the trait requires it, so an impl method's own attribute means nothing.
+                impl_method.def.attributes.secondary.retain(|attribute| {
+                    let is_deprecated =
+                        matches!(attribute.kind, SecondaryAttributeKind::Deprecated(..));
+                    if is_deprecated {
+                        let location = attribute.location;
+                        errors
+                            .push(DefCollectorErrorKind::DeprecatedOnTraitImplMethod { location });
+                    }
+                    !is_deprecated
+                });
 
                 let func_id = interner.push_empty_fn();
                 let location = impl_method.location();

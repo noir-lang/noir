@@ -380,8 +380,8 @@ impl NodeInterner {
             obligations.extend(self.instantiated_where_clause(*existing, &instantiation_bindings));
             // How much of the obligations' unknowns `bindings` decides: one for each unknown with
             // a known head, and one more for each that is fully known. That is at most twice the
-            // number of unknowns, so the loop ends even if the bindings hold a cycle. An impl's
-            // own generics are fresh each time it serves a bound, so they aren't counted.
+            // number of unknowns, so the loop ends. An impl's own generics are fresh each time it
+            // serves a bound, so they aren't counted.
             let unknowns = unknowns_of(&obligations);
             let decided = |bindings: &TypeBindings| -> usize {
                 unknowns
@@ -987,15 +987,13 @@ impl NodeInterner {
         self.assumed_trait_implementations.remove(&trait_id);
 
         // Also remove assumed implementations for the traits a bound on this one implies
-        let implied_trait_ids: Vec<TraitId> = self
-            .try_get_trait(trait_id)
-            .map(|the_trait| {
+        let implied_trait_ids: Vec<TraitId> =
+            self.try_get_trait(trait_id).map_or_default(|the_trait| {
                 let parents = the_trait.parent_bounds().map(|bound| bound.trait_id());
                 let associated_type_bounds =
                     the_trait.associated_type_bounds.values().flatten().map(|bound| bound.trait_id);
                 parents.chain(associated_type_bounds).collect()
-            })
-            .unwrap_or_default();
+            });
         for implied_trait_id in implied_trait_ids {
             self.remove_assumed_trait_implementations_for_trait_and_implied(
                 implied_trait_id,

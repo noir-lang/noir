@@ -1,0 +1,6 @@
+[registry]
+# Dependency cooldown: the resolver skips registry versions published less than a week ago,
+# unless they are already in `Cargo.lock`. Malicious releases are usually caught and yanked within
+# days, so this keeps them out of `cargo update` and Dependabot PRs. Keep in sync with the cargo
+# `cooldown` in `.github/dependabot.yml`.
+global-min-publish-age = "7 days"

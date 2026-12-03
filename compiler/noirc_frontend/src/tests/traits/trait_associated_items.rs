@@ -4258,3 +4258,84 @@ fn bool_associated_type_result_is_not_a_shift_operand() {
     "#;
     check_errors(src);
 }
+
+/// `g` leaves `x.foo()` to be resolved at monomorphization. Searching for the `Foo` impl solves
+/// `U` through the where clause of the `Conv<W>` impl, so `U` in the body of `foo` is `Field`.
+#[test]
+fn impl_generic_solved_through_a_nested_where_clause_at_monomorphization() {
+    let src = r#"
+    pub struct Wrap<V> {}
+
+    trait Mk {
+        type Out;
+        fn mk() -> Self::Out;
+    }
+
+    impl Mk for u8 {
+        type Out = Field;
+        fn mk() -> Field {
+            7
+        }
+    }
+
+    trait Conv<W> {
+        fn conv(self) -> W;
+    }
+
+    impl<V, W> Conv<W> for Wrap<V> where V: Mk<Out = W> {
+        fn conv(self) -> W {
+            V::mk()
+        }
+    }
+
+    trait Getter {
+        type Out;
+    }
+
+    impl<V> Getter for Wrap<V> {
+        type Out = Field;
+    }
+
+    trait Foo {
+        fn foo(self) -> Field;
+    }
+
+    impl<T, U> Foo for T where T: Conv<U>, T: Getter<Out = U> {
+        fn foo(self) -> Field {
+            let u: U = self.conv();
+            let _ = u;
+            3
+        }
+    }
+
+    fn g<X: Foo>(x: X) -> Field {
+        x.foo()
+    }
+
+    fn main() -> pub Field {
+        g(Wrap::<u8> {})
+    }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub Field {
+        g$f1({
+            ()
+        })
+    }
+    fn g$f1(x$l0: ()) -> Field {
+        foo$f2(x$l0)
+    }
+    fn foo$f2(self$l1: ()) -> Field {
+        let u$l2 = conv$f3(self$l1);
+        let _$l3 = u$l2;
+        3
+    }
+    fn conv$f3(self$l4: ()) -> Field {
+        mk$f4()
+    }
+    fn mk$f4() -> Field {
+        7
+    }
+    ");
+}

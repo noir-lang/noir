@@ -131,7 +131,7 @@ pub struct NodeInterner {
     // Struct and Enum map.
     //
     // Each type definition is possibly shared across multiple type nodes.
-    // It is also mutated through the RefCell during name resolution to append
+    // It is also mutated through its `Shared` handle during name resolution to append
     // methods from impls to the type.
     data_types: HashMap<TypeId, Shared<DataType>>,
 
@@ -151,8 +151,7 @@ pub struct NodeInterner {
     // Trait map.
     //
     // Each trait definition is possibly shared across multiple type nodes.
-    // It is also mutated through the RefCell during name resolution to append
-    // methods from impls to the type.
+    // It is also mutated during name resolution to append methods from impls to the type.
     pub(crate) traits: HashMap<TraitId, Trait>,
 
     // Trait implementation map
@@ -232,7 +231,7 @@ pub struct NodeInterner {
     globals: Vec<GlobalInfo>,
     global_attributes: HashMap<GlobalId, Vec<SecondaryAttribute>>,
 
-    next_type_variable_id: std::cell::Cell<usize>,
+    next_type_variable_id: std::sync::atomic::AtomicUsize,
 
     /// A map from a type and method name to a function id for the method.
     /// This can resolve to potentially multiple methods if the same method name is
@@ -526,7 +525,7 @@ impl Default for NodeInterner {
             ordering_type: None,
             instantiation_bindings: HashMap::default(),
             field_indices: HashMap::default(),
-            next_type_variable_id: std::cell::Cell::new(0),
+            next_type_variable_id: std::sync::atomic::AtomicUsize::new(0),
             globals: Vec::new(),
             global_attributes: HashMap::default(),
             methods: HashMap::default(),
@@ -940,8 +939,7 @@ impl NodeInterner {
     }
 
     pub fn next_type_variable_id(&self) -> TypeVariableId {
-        let id = self.next_type_variable_id.get();
-        self.next_type_variable_id.set(id + 1);
+        let id = self.next_type_variable_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         TypeVariableId(id)
     }
 
@@ -1160,8 +1158,7 @@ impl NodeInterner {
             self.methods
                 .get(&key)
                 .and_then(|h| h.get(method_name))
-                .map(|methods| methods.find_trait_methods(typ, has_self_arg, self))
-                .unwrap_or_default()
+                .map_or_default(|methods| methods.find_trait_methods(typ, has_self_arg, self))
         } else {
             Vec::new()
         }
@@ -1192,16 +1189,14 @@ impl NodeInterner {
     /// Same as [`Self::method_candidate_ids`] but for `impl<T>`-style generic
     /// trait impls keyed under `TypeMethodKey::Generic`.
     pub fn generic_method_candidate_ids(&self, method_name: &str) -> Vec<FuncId> {
-        self.generic_methods(method_name)
-            .map(|methods| {
-                methods
-                    .direct
-                    .iter()
-                    .map(|m| m.method)
-                    .chain(methods.trait_impl_methods.iter().map(|m| m.method))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.generic_methods(method_name).map_or_default(|methods| {
+            methods
+                .direct
+                .iter()
+                .map(|m| m.method)
+                .chain(methods.trait_impl_methods.iter().map(|m| m.method))
+                .collect()
+        })
     }
 
     /// Looks up methods at impls for all types `T`, e.g. `impl<T> Foo for T`.
@@ -1214,8 +1209,7 @@ impl NodeInterner {
         has_self_arg: bool,
     ) -> Vec<(FuncId, TraitId, Type)> {
         self.generic_methods(method_name)
-            .map(|methods| methods.find_trait_methods(typ, has_self_arg, self))
-            .unwrap_or_default()
+            .map_or_default(|methods| methods.find_trait_methods(typ, has_self_arg, self))
     }
 
     /// Tags the given identifier with the selected `trait_impl` so that monomorphization
