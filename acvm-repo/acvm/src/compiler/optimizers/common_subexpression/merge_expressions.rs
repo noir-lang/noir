@@ -11,6 +11,7 @@ use acir::{
 };
 use rustc_hash::FxHashMap;
 
+use super::InverseCache;
 use crate::compiler::{CircuitSimulator, optimizers::GeneralOptimizer};
 
 pub(crate) struct MergeExpressionsOptimizer<F: AcirField> {
@@ -84,6 +85,8 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
             }
         }
 
+        let mut inverses = InverseCache::default();
+
         // For each opcode, try to get a target opcode to merge with
         for (op1, opcode) in circuit.opcodes.iter().enumerate() {
             if !matches!(opcode, Opcode::AssertZero(_)) {
@@ -125,13 +128,14 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
                             (
                                 Some(Opcode::AssertZero(expr_use)),
                                 Some(Opcode::AssertZero(expr_define)),
-                            ) => Self::merge_expression(expr_use, expr_define, w).map(|expr| {
-                                let witnesses: Vec<Witness> =
-                                    CircuitSimulator::expr_witness(expr_use)
-                                        .chain(CircuitSimulator::expr_witness(expr_define))
-                                        .collect();
-                                (expr, witnesses)
-                            }),
+                            ) => Self::merge_expression(&mut inverses, expr_use, expr_define, w)
+                                .map(|expr| {
+                                    let witnesses: Vec<Witness> =
+                                        CircuitSimulator::expr_witness(expr_use)
+                                            .chain(CircuitSimulator::expr_witness(expr_define))
+                                            .collect();
+                                    (expr, witnesses)
+                                }),
                             _ => None,
                         };
 
@@ -246,6 +250,7 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
     // Merge 'expr' into 'target' via Gaussian elimination on 'w'
     // Returns None if the expressions cannot be merged
     fn merge_expression(
+        inverses: &mut InverseCache<F>,
         target: &Expression<F>,
         expr: &Expression<F>,
         witness: Witness,
@@ -270,7 +275,7 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
                             i.0 != F::zero(),
                             "merge_expression: attempting to divide k.0 by F::zero"
                         );
-                        let expr = target.add_mul(-(k.0 / i.0), expr);
+                        let expr = target.add_mul(-inverses.divide(k.0, i.0), expr);
                         let expr = GeneralOptimizer::optimize(expr);
                         return Some(expr);
                     }
@@ -298,7 +303,9 @@ mod tests {
         assert_circuit_snapshot,
         compiler::{
             CircuitSimulator,
-            optimizers::common_subexpression::merge_expressions::MergeExpressionsOptimizer,
+            optimizers::common_subexpression::{
+                InverseCache, merge_expressions::MergeExpressionsOptimizer,
+            },
         },
     };
     use acir::{
@@ -338,6 +345,94 @@ mod tests {
         return values: [w2]
         ASSERT w2 = 2*w0 + 14
         ");
+    }
+
+    #[test]
+    fn merges_expressions_scaled_by_a_non_unit_coefficient() {
+        // w1 = (w0 + 6) / 3 is substituted into w2 = 6*w1 and w3 = 9*w1 + w0, each scaling the
+        // definition by `k / 3`, which reuses the inverse of 3.
+        let src = "
+        private parameters: [w0]
+        public parameters: []
+        return values: [w2, w3]
+        ASSERT 3*w1 = w0 + 6
+        ASSERT w2 = 6*w1
+        ASSERT 3*w4 = w0 + 3
+        ASSERT w3 = 9*w4 + w0
+        ";
+        let circuit = Circuit::from_str(src).unwrap();
+        let optimized_circuit = merge_expressions(circuit);
+        assert_circuit_snapshot!(optimized_circuit, @r"
+        private parameters: [w0]
+        public parameters: []
+        return values: [w2, w3]
+        ASSERT w2 = 2*w0 + 12
+        ASSERT w3 = 4*w0 + 9
+        ");
+    }
+
+    #[test]
+    fn merges_expressions_scaled_by_a_unit_coefficient() {
+        // The witness being eliminated has coefficient 1 in one definition and -1 in the other.
+        let src = "
+        private parameters: [w0]
+        public parameters: []
+        return values: [w2, w3]
+        ASSERT w1 = 2*w0 + 1
+        ASSERT w2 = 5*w1
+        ASSERT -w4 = 3*w0 + 2
+        ASSERT w3 = 7*w4 + w0
+        ";
+        let circuit = Circuit::from_str(src).unwrap();
+        let optimized_circuit = merge_expressions(circuit);
+        assert_circuit_snapshot!(optimized_circuit, @r"
+        private parameters: [w0]
+        public parameters: []
+        return values: [w2, w3]
+        ASSERT w2 = 10*w0 + 5
+        ASSERT w3 = -20*w0 - 14
+        ");
+    }
+
+    #[test]
+    fn merge_expression_scales_by_the_ratio_of_coefficients() {
+        // Eliminating w0 from `k*w0 + w2` using `i*w0 + w1` gives `w2 - (k / i)*w1`.
+        let field = |v: i128| FieldElement::from(v);
+        let half = FieldElement::from(2u128).inverse();
+        let cases = [
+            // (k, i, k / i)
+            (field(3), field(1), field(3)),
+            (field(3), field(-1), field(-3)),
+            (field(6), field(3), field(2)),
+            (field(-8), field(4), field(-2)),
+            (field(3), field(2), field(3) * half),
+        ];
+        let mut inverses = InverseCache::default();
+        // Every case runs twice, so the second run reuses the memoized inverses.
+        for (k, i, ratio) in cases.into_iter().chain(cases) {
+            let target = Expression {
+                mul_terms: vec![],
+                linear_combinations: vec![(k, Witness(0)), (FieldElement::one(), Witness(2))],
+                q_c: FieldElement::zero(),
+            };
+            let definition = Expression {
+                mul_terms: vec![],
+                linear_combinations: vec![(i, Witness(0)), (FieldElement::one(), Witness(1))],
+                q_c: FieldElement::zero(),
+            };
+            let expected = Expression {
+                mul_terms: vec![],
+                linear_combinations: vec![(-ratio, Witness(1)), (FieldElement::one(), Witness(2))],
+                q_c: FieldElement::zero(),
+            };
+            let merged = MergeExpressionsOptimizer::merge_expression(
+                &mut inverses,
+                &target,
+                &definition,
+                Witness(0),
+            );
+            assert_eq!(merged, Some(expected), "k = {k}, i = {i}");
+        }
     }
 
     #[test]
@@ -428,7 +523,12 @@ mod tests {
             q_c: FieldElement::zero(),
         };
         assert_eq!(
-            MergeExpressionsOptimizer::merge_expression(&opcode_a, &opcode_b, Witness(0),),
+            MergeExpressionsOptimizer::merge_expression(
+                &mut InverseCache::default(),
+                &opcode_a,
+                &opcode_b,
+                Witness(0),
+            ),
             Some(opcode_a)
         );
     }

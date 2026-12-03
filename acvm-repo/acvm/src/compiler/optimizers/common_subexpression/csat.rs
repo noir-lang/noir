@@ -1,7 +1,4 @@
-use std::{
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
-};
+use std::{cmp::Ordering, collections::HashSet};
 
 use acir::{
     AcirField,
@@ -9,6 +6,7 @@ use acir::{
 };
 use indexmap::IndexMap;
 
+use super::InverseCache;
 use crate::compiler::simulator::unresolved_witnesses;
 
 /// Minimum width accepted by the `CSatTransformer`.
@@ -41,10 +39,8 @@ pub(crate) struct CSatTransformer<F: AcirField> {
     width: usize,
     /// Track the witness that can be solved
     solvable_witness: HashSet<Witness>,
-    /// Cache of field-element inverses, used to normalize intermediate expressions.
-    /// Coefficients repeat heavily across a circuit (e.g. constant matrices, powers of two),
-    /// so memoizing avoids recomputing the same expensive modular inversion many times.
-    inverse_cache: HashMap<F, F>,
+    /// Inverses of the coefficients that intermediate expressions are normalized and rescaled by.
+    inverses: InverseCache<F>,
 }
 
 impl<F: AcirField> CSatTransformer<F> {
@@ -54,7 +50,11 @@ impl<F: AcirField> CSatTransformer<F> {
     pub(crate) fn new(width: usize) -> CSatTransformer<F> {
         assert!(width >= MIN_EXPRESSION_WIDTH, "width has to be at least {MIN_EXPRESSION_WIDTH}");
 
-        CSatTransformer { width, solvable_witness: HashSet::new(), inverse_cache: HashMap::new() }
+        CSatTransformer {
+            width,
+            solvable_witness: HashSet::new(),
+            inverses: InverseCache::default(),
+        }
     }
 
     /// Check if the equation 'expression=0' can be solved, and if yes, add the solved witness to set of solvable witness
@@ -280,8 +280,7 @@ impl<F: AcirField> CSatTransformer<F> {
         if a == -F::one() {
             return (a, -expr);
         }
-        // Coefficients repeat heavily, so memoize the inverse to avoid recomputing it.
-        let a_inverse = *self.inverse_cache.entry(a).or_insert_with(|| a.inverse());
+        let a_inverse = self.inverses.inverse(a);
         assert!(a_inverse != F::zero(), "normalize: the first coefficient is non-invertible");
         (a, expr * a_inverse)
     }
@@ -304,7 +303,7 @@ impl<F: AcirField> CSatTransformer<F> {
                 l != F::zero(),
                 "get_or_create_intermediate_var: attempting to divide l by F::zero()"
             );
-            (k / l, iv)
+            (self.inverses.divide(k, l), iv)
         } else {
             let inter_var = Witness::new(*num_witness);
             *num_witness += 1;
@@ -593,6 +592,99 @@ mod tests {
             expr,
             &mut num_witness,
         );
+    }
+
+    #[test]
+    fn get_or_create_intermediate_var_rescales_a_reused_variable() {
+        // Each case defines an intermediate variable from `l * (w0 + 3*w1)` and then requests it
+        // again for `k * (w0 + 3*w1)`, which must be expressed as `(k / l) * iv`.
+        let field = |v: i128| FieldElement::from(v);
+        let half = FieldElement::from(2u128).inverse();
+        let cases = [
+            // (l, k, k / l)
+            (field(1), field(7), field(7)),
+            (field(-1), field(5), field(-5)),
+            (field(-1), field(-1), field(1)),
+            (field(2), field(6), field(3)),
+            (field(4), field(-4), field(-1)),
+            (field(3), field(3), field(1)),
+            (field(2), field(3), field(3) * half),
+            (field(-2), field(5), field(-5) * half),
+        ];
+
+        for (l, k, expected_scale) in cases {
+            let w0 = Witness(0);
+            let w1 = Witness(1);
+            let iv = Witness(2);
+            let expr = |coefficient: FieldElement| Expression {
+                mul_terms: vec![],
+                linear_combinations: vec![(coefficient, w0), (coefficient * field(3), w1)],
+                q_c: FieldElement::zero(),
+            };
+
+            let mut intermediate_variables = IndexMap::new();
+            let mut num_witness = 2;
+            let mut optimizer = CSatTransformer::new(MIN_EXPRESSION_WIDTH);
+
+            let created = optimizer.get_or_create_intermediate_var(
+                &mut intermediate_variables,
+                expr(l),
+                &mut num_witness,
+            );
+            assert_eq!(created, (FieldElement::one(), iv), "l = {l}");
+
+            // Repeated requests reuse the memoized inverse of `l`.
+            for _ in 0..2 {
+                let (scale, witness) = optimizer.get_or_create_intermediate_var(
+                    &mut intermediate_variables,
+                    expr(k),
+                    &mut num_witness,
+                );
+                assert_eq!(witness, iv, "l = {l}, k = {k}");
+                assert_eq!(scale, expected_scale, "l = {l}, k = {k}");
+                assert_eq!(scale * l, k, "l = {l}, k = {k}");
+            }
+            assert_eq!(num_witness, 3, "the variable is reused, not recreated");
+        }
+    }
+
+    #[test]
+    fn transform_reuses_a_scaled_intermediate_variable() {
+        // Both opcodes slice `b + c` (scaled by -2 and -6 respectively) into an intermediate
+        // variable `t`, so the second one reuses `t` scaled by `-6 / -2 = 3`.
+        let a = Witness(0);
+        let b = Witness(1);
+        let c = Witness(2);
+        let d = Witness(3);
+        let e = Witness(4);
+        let t = Witness(5);
+
+        let mut intermediate_variables: IndexMap<
+            Expression<FieldElement>,
+            (FieldElement, Witness),
+        > = IndexMap::new();
+        let mut num_witness = 5;
+
+        let mut optimizer = CSatTransformer::new(MIN_EXPRESSION_WIDTH);
+        for w in [b, c, d] {
+            optimizer.mark_solvable(w);
+        }
+
+        let opcode_a = Expression::from_str(&format!("{a} - 2*{b} - 2*{c} - 7*{d}")).unwrap();
+        let got_a = optimizer.transform(opcode_a, &mut intermediate_variables, &mut num_witness);
+        let opcode_e = Expression::from_str(&format!("{e} - 6*{b} - 6*{c} - 7*{d}")).unwrap();
+        let got_e = optimizer.transform(opcode_e, &mut intermediate_variables, &mut num_witness);
+
+        // t = -2*b - 2*c
+        assert_eq!(intermediate_variables.len(), 1);
+        let (_, normalized_slice) = CSatTransformer::new(MIN_EXPRESSION_WIDTH)
+            .normalize(Expression::from_str(&format!("{b} + {c}")).unwrap());
+        assert_eq!(intermediate_variables[&normalized_slice], (FieldElement::from(-2i128), t));
+
+        // a - 7*d + t = a - 2*b - 2*c - 7*d
+        assert_eq!(got_a, Expression::from_str(&format!("{a} - 7*{d} + {t}")).unwrap());
+        // e - 7*d + 3*t = e - 6*b - 6*c - 7*d
+        assert_eq!(got_e, Expression::from_str(&format!("-7*{d} + {e} + 3*{t}")).unwrap());
     }
 
     #[test]

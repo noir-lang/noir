@@ -60,7 +60,7 @@
 //! ### `redundant_range`
 //!
 //! The 'range optimization' pass, from the optimizers module, will remove any redundant range opcodes.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use acir::{
     AcirField,
@@ -278,6 +278,34 @@ fn transform_internal_once<F: AcirField>(
         range_optimizer.replace_redundant_ranges(new_acir_opcode_positions);
 
     (acir, new_acir_opcode_positions)
+}
+
+/// Memoized field-element inverses for the sub-passes that scale expressions by a coefficient.
+///
+/// A modular inversion costs far more than a multiplication, and the same coefficients recur
+/// throughout a circuit (e.g. constant matrices, powers of two), so each inverse is computed once.
+/// Dividing by ±1 needs no inverse at all.
+#[derive(Default)]
+struct InverseCache<F: AcirField> {
+    inverses: HashMap<F, F>,
+}
+
+impl<F: AcirField> InverseCache<F> {
+    /// Returns `a⁻¹`, or zero if `a` is zero (as [`AcirField::inverse`] does).
+    fn inverse(&mut self, a: F) -> F {
+        *self.inverses.entry(a).or_insert_with(|| a.inverse())
+    }
+
+    /// Returns `numerator / denominator`, the same field element as the `/` operator.
+    fn divide(&mut self, numerator: F, denominator: F) -> F {
+        if denominator == F::one() {
+            numerator
+        } else if denominator == -F::one() {
+            -numerator
+        } else {
+            numerator * self.inverse(denominator)
+        }
+    }
 }
 
 /// Find the witness with the highest ID in the circuit.
