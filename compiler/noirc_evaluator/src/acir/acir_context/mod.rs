@@ -22,7 +22,7 @@ use noirc_artifacts::ssa::{InternalBug, SsaReport};
 use noirc_errors::call_stack::{CallStack, CallStackHelper};
 use num_bigint::BigUint;
 use num_integer::Integer;
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::borrow::Cow;
 
 use crate::ssa::ir::{instruction::Endian, types::NumericType};
@@ -54,6 +54,10 @@ pub(crate) struct AcirContext<F: AcirField> {
 
     constant_witnesses: HashMap<F, Witness>,
 
+    /// The witnesses of [`GeneratedAcir::input_witnesses`], for fast membership checks.
+    /// Both are set by [`Self::set_input_witnesses`].
+    input_witnesses: HashSet<Witness>,
+
     /// An in-memory representation of ACIR.
     ///
     /// This struct will progressively be populated
@@ -72,6 +76,7 @@ impl<F: AcirField> AcirContext<F> {
             brillig_stdlib,
             vars: Default::default(),
             constant_witnesses: Default::default(),
+            input_witnesses: Default::default(),
             acir_ir: Default::default(),
             warnings: Default::default(),
         }
@@ -82,6 +87,12 @@ impl<F: AcirField> AcirContext<F> {
     /// * the index of the last created witness otherwise (starting with 0)
     pub(crate) fn current_witness_index(&self) -> Option<Witness> {
         self.acir_ir.current_witness_index()
+    }
+
+    /// Sets the input witnesses of the circuit.
+    pub(crate) fn set_input_witnesses(&mut self, input_witnesses: Vec<Witness>) {
+        self.input_witnesses = input_witnesses.iter().copied().collect();
+        self.acir_ir.input_witnesses = input_witnesses;
     }
 
     pub(crate) fn extract_witnesses(&self, inputs: &[AcirValue]) -> Vec<Witness> {
@@ -151,7 +162,7 @@ impl<F: AcirField> AcirContext<F> {
         }
 
         if let Some(w) = self.var_to_expression(lhs)?.to_witness()
-            && self.acir_ir.input_witnesses.contains(&w)
+            && self.input_witnesses.contains(&w)
         {
             //Input witnesses are not replaced
             return Ok(());
@@ -1717,7 +1728,7 @@ mod tests {
             let one = context.add_constant(1_u128);
 
             let lhs_witness = context.var_to_witness(lhs).unwrap();
-            context.acir_ir.input_witnesses = vec![lhs_witness];
+            context.set_input_witnesses(vec![lhs_witness]);
 
             context.bound_constraint_with_offset(lhs, rhs, offset_var, 128, one).unwrap();
 
@@ -1773,7 +1784,7 @@ mod tests {
         let one = context.add_constant(1_u128);
 
         let lhs_witness = context.var_to_witness(lhs).unwrap();
-        context.acir_ir.input_witnesses = vec![lhs_witness];
+        context.set_input_witnesses(vec![lhs_witness]);
 
         context.bound_constraint_with_offset(lhs, rhs, one, 128, one).unwrap();
 
@@ -1828,7 +1839,7 @@ mod tests {
         let lhs_witness = context.var_to_witness(lhs).unwrap();
         let rhs_witness = context.var_to_witness(rhs).unwrap();
         let predicate_witness = context.var_to_witness(predicate).unwrap();
-        context.acir_ir.input_witnesses = vec![lhs_witness, rhs_witness, predicate_witness];
+        context.set_input_witnesses(vec![lhs_witness, rhs_witness, predicate_witness]);
 
         context.bound_constraint_with_offset(lhs, rhs, one, bits, predicate).unwrap();
     }

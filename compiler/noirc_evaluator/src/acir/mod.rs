@@ -202,8 +202,8 @@ impl<'a> Context<'a> {
     ) -> Result<GeneratedAcir<FieldElement>, RuntimeError> {
         let dfg = &main_func.dfg;
         let entry_block = &dfg[main_func.entry_block()];
-        self.acir_context.acir_ir.input_witnesses =
-            self.convert_ssa_block_params(entry_block.parameters(), dfg)?;
+        let input_witnesses = self.convert_ssa_block_params(entry_block.parameters(), dfg)?;
+        self.acir_context.set_input_witnesses(input_witnesses);
 
         let num_return_witnesses = dfg.get_num_return_witnesses(main_func)?;
 
@@ -297,7 +297,8 @@ impl<'a> Context<'a> {
         })?;
         let arguments = self.gen_brillig_parameters(dfg[main_func.entry_block()].parameters(), dfg);
 
-        self.acir_context.acir_ir.input_witnesses = self.acir_context.extract_witnesses(&inputs);
+        let input_witnesses = self.acir_context.extract_witnesses(&inputs);
+        self.acir_context.set_input_witnesses(input_witnesses);
         let returns = main_func.returns().unwrap_or_default();
 
         // Check the flattened size of return values to avoid OOM during Brillig entry point generation
