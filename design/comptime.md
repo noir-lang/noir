@@ -79,11 +79,13 @@ unsolved variable. It resolves only against a substitution that holds the soluti
 
 Two rules make a solution visible wherever such a value can go:
 
-- A frame starts from its caller's substitution, with its own bindings on top. A closure
-  frame puts the closure's creation-time substitution on top instead. The interpreter extends
-  the caller's substitution in place and puts back what the call changed when it returns, so a
-  call never copies the frame it inherits. A value passed
-  in therefore resolves in the callee, including through a `&mut` or a closure capture.
+- A frame starts from its caller's substitution, with its own bindings on top; for a closure,
+  those are the substitution of the frame it was created in. A function call extends the
+  caller's substitution in place and puts back what it changed when it returns, so it does not
+  copy the frame it inherits. A closure keeps a copy of the substitution of the frame it was
+  created in, and a call to it changes only the variables whose state differs from the caller's.
+  A value passed in therefore resolves in the callee, including through a `&mut` or a closure
+  capture.
 - When a call returns, every variable the callee solved that the caller can see is copied into
   the caller: for a function, those occurring in the types its generics were instantiated
   with; for a closure, those occurring in its own type, which includes what it captured. A
