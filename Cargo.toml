@@ -257,6 +257,17 @@ syn = "3.0"
 # See https://ritik-mishra.medium.com/resolving-the-wasm-pack-error-locals-exceed-maximum-ec3a9d96685b
 opt-level = 1
 
+# Profile for the binaries shipped in releases and nightlies (built by `just package`).
+# Whole-program LTO with a single codegen unit makes `nargo compile` about 5-10% faster and the
+# `nargo` binary about 24% smaller than `release`, at the cost of a several times slower build of
+# each binary. CI builds `release` many times per PR, so those settings live here and not in
+# `release`. `panic = "abort"` is deliberately not set: the compiler catches panics in places and
+# relies on rayon propagating panics across threads.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # release mode with extra checks, e.g. overflow checks
 [profile.release-pedantic]
 inherits = "release"
