@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use acir::{
     AcirField,
@@ -9,23 +9,24 @@ use acir::{
     },
     native_types::{Expression, Witness},
 };
-use rustc_hash::FxHashMap;
+use itertools::Itertools;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::InverseCache;
 use crate::compiler::{CircuitSimulator, optimizers::GeneralOptimizer};
 
 pub(crate) struct MergeExpressionsOptimizer<F: AcirField> {
-    resolved_blocks: HashMap<BlockId, BTreeSet<Witness>>,
-    modified_gates: HashMap<usize, Opcode<F>>,
-    deleted_gates: BTreeSet<usize>,
+    resolved_blocks: FxHashMap<BlockId, Vec<Witness>>,
+    modified_gates: FxHashMap<usize, Opcode<F>>,
+    deleted_gates: FxHashSet<usize>,
 }
 
 impl<F: AcirField> MergeExpressionsOptimizer<F> {
     pub(crate) fn new() -> Self {
         MergeExpressionsOptimizer {
-            resolved_blocks: HashMap::new(),
-            modified_gates: HashMap::new(),
-            deleted_gates: BTreeSet::new(),
+            resolved_blocks: FxHashMap::default(),
+            modified_gates: FxHashMap::default(),
+            deleted_gates: FxHashSet::default(),
         }
     }
 
@@ -59,16 +60,16 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
     #[tracing::instrument(level = "trace", name = "merge_expressions", skip_all)]
     pub(crate) fn eliminate_intermediate_variable(
         &mut self,
-        circuit: &Circuit<F>,
+        mut circuit: Circuit<F>,
         acir_opcode_positions: Vec<usize>,
-    ) -> (Vec<Opcode<F>>, Vec<usize>) {
+    ) -> (Circuit<F>, Vec<usize>) {
         // Initialization
         self.modified_gates.clear();
         self.deleted_gates.clear();
         self.resolved_blocks.clear();
 
         // Keep track, for each witness, of the gates that use it
-        let circuit_io: BTreeSet<Witness> =
+        let circuit_io: FxHashSet<Witness> =
             circuit.circuit_arguments().union(&circuit.public_inputs().0).copied().collect();
 
         let mut used_witnesses: FxHashMap<Witness, BTreeSet<usize>> = FxHashMap::default();
@@ -93,7 +94,7 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
                 continue;
             }
             // The opcode might have been modified by an earlier merge, so use its current version.
-            let input_witnesses = match self.get_opcode(op1, circuit) {
+            let input_witnesses = match self.get_opcode(op1, &circuit) {
                 Some(opcode) => self.witness_inputs(opcode),
                 None => continue,
             };
@@ -122,18 +123,22 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
                         // borrowed opcodes, collecting owned results so the borrows are released
                         // before we mutate the optimizer state below.
                         let merge = match (
-                            self.get_opcode(target, circuit),
-                            self.get_opcode(source, circuit),
+                            self.get_opcode(target, &circuit),
+                            self.get_opcode(source, &circuit),
                         ) {
                             (
                                 Some(Opcode::AssertZero(expr_use)),
                                 Some(Opcode::AssertZero(expr_define)),
                             ) => Self::merge_expression(&mut inverses, expr_use, expr_define, w)
                                 .map(|expr| {
-                                    let witnesses: Vec<Witness> =
+                                    // Updating the usage of a witness is idempotent, so each witness
+                                    // only needs to be visited once.
+                                    let mut witnesses: Vec<Witness> =
                                         CircuitSimulator::expr_witness(expr_use)
                                             .chain(CircuitSimulator::expr_witness(expr_define))
                                             .collect();
+                                    witnesses.sort_unstable();
+                                    witnesses.dedup();
                                     (expr, witnesses)
                                 }),
                             _ => None,
@@ -161,16 +166,20 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
         }
 
         // Construct the new circuit from modified/deleted gates
-        let mut new_circuit = Vec::new();
-        let mut new_acir_opcode_positions = Vec::new();
+        let mut new_opcodes = Vec::with_capacity(circuit.opcodes.len() - self.deleted_gates.len());
+        let mut new_acir_opcode_positions = Vec::with_capacity(new_opcodes.capacity());
 
-        for (i, opcode_position) in acir_opcode_positions.iter().enumerate() {
-            if let Some(opcode) = self.get_opcode(i, circuit) {
-                new_circuit.push(opcode.clone());
-                new_acir_opcode_positions.push(*opcode_position);
+        let opcodes = std::mem::take(&mut circuit.opcodes);
+        for (i, (opcode, opcode_position)) in
+            opcodes.into_iter().zip_eq(acir_opcode_positions).enumerate()
+        {
+            if self.deleted_gates.contains(&i) {
+                continue;
             }
+            new_opcodes.push(self.modified_gates.remove(&i).unwrap_or(opcode));
+            new_acir_opcode_positions.push(opcode_position);
         }
-        (new_circuit, new_acir_opcode_positions)
+        (Circuit { opcodes: new_opcodes, ..circuit }, new_acir_opcode_positions)
     }
 
     fn for_each_brillig_input_witness(&self, input: &BrilligInputs<F>, mut f: impl FnMut(Witness)) {
@@ -206,45 +215,40 @@ impl<F: AcirField> MergeExpressionsOptimizer<F> {
         }
     }
 
-    // Returns the input witnesses used by the opcode
-    fn witness_inputs(&self, opcode: &Opcode<F>) -> BTreeSet<Witness> {
-        match opcode {
+    /// Returns the witnesses used by the opcode, in ascending order and without duplicates.
+    fn witness_inputs(&self, opcode: &Opcode<F>) -> Vec<Witness> {
+        let mut witnesses: Vec<Witness> = match opcode {
             Opcode::AssertZero(expr) => CircuitSimulator::expr_witness(expr).collect(),
             Opcode::BlackBoxFuncCall(bb_func) => {
-                let mut witnesses = bb_func.get_input_witnesses();
+                let mut witnesses: Vec<Witness> =
+                    bb_func.get_input_witnesses().into_iter().collect();
                 witnesses.extend(bb_func.get_outputs_vec());
-                if let Some(w) = bb_func.get_predicate() {
-                    witnesses.insert(w);
-                }
+                witnesses.extend(bb_func.get_predicate());
                 witnesses
             }
-            Opcode::MemoryOp { block_id: _, op } => [op.index, op.value].into_iter().collect(),
-
-            Opcode::MemoryInit { block_id: _, init, block_type: _ } => {
-                init.iter().copied().collect()
-            }
+            Opcode::MemoryOp { block_id: _, op } => vec![op.index, op.value],
+            Opcode::MemoryInit { block_id: _, init, block_type: _ } => init.clone(),
             Opcode::BrilligCall { inputs, outputs, predicate, .. } => {
-                let mut witnesses = BTreeSet::new();
+                let mut witnesses = Vec::new();
                 for i in inputs {
-                    self.for_each_brillig_input_witness(i, |witness| {
-                        witnesses.insert(witness);
-                    });
+                    self.for_each_brillig_input_witness(i, |witness| witnesses.push(witness));
                 }
                 witnesses.extend(CircuitSimulator::expr_witness(predicate));
                 for i in outputs {
-                    self.for_each_brillig_output_witness(i, |witness| {
-                        witnesses.insert(witness);
-                    });
+                    self.for_each_brillig_output_witness(i, |witness| witnesses.push(witness));
                 }
                 witnesses
             }
             Opcode::Call { id: _, inputs, outputs, predicate } => {
-                let mut witnesses: BTreeSet<Witness> = inputs.iter().copied().collect();
+                let mut witnesses = inputs.clone();
                 witnesses.extend(outputs);
                 witnesses.extend(CircuitSimulator::expr_witness(predicate));
                 witnesses
             }
-        }
+        };
+        witnesses.sort_unstable();
+        witnesses.dedup();
+        witnesses
     }
 
     // Merge 'expr' into 'target' via Gaussian elimination on 'w'
@@ -317,11 +321,9 @@ mod tests {
     fn merge_expressions(circuit: Circuit<FieldElement>) -> Circuit<FieldElement> {
         assert!(CircuitSimulator::check_circuit(&circuit).is_none());
         let mut merge_optimizer = MergeExpressionsOptimizer::new();
-        let acir_opcode_positions = vec![0; 20];
-        let (opcodes, _) =
-            merge_optimizer.eliminate_intermediate_variable(&circuit, acir_opcode_positions);
-        let mut optimized_circuit = circuit;
-        optimized_circuit.opcodes = opcodes;
+        let acir_opcode_positions = vec![0; circuit.opcodes.len()];
+        let (optimized_circuit, _) =
+            merge_optimizer.eliminate_intermediate_variable(circuit, acir_opcode_positions);
 
         // check that the circuit is still valid after optimization
         assert!(CircuitSimulator::check_circuit(&optimized_circuit).is_none());
@@ -433,6 +435,35 @@ mod tests {
             );
             assert_eq!(merged, Some(expected), "k = {k}, i = {i}");
         }
+    }
+
+    #[test]
+    fn merges_a_chain_of_expressions_and_keeps_the_positions_of_the_remaining_opcodes() {
+        // `w1` links the first two opcodes and `w2` links the merged opcode with the third one,
+        // so the whole chain collapses into the last opcode.
+        let src = "
+        private parameters: [w0]
+        public parameters: []
+        return values: [w3]
+        BLACKBOX::RANGE input: w0, bits: 8
+        ASSERT w1 = w0 + 1
+        ASSERT w2 = w1 + 2
+        ASSERT w3 = w2 + 3
+        BLACKBOX::RANGE input: w3, bits: 8
+        ";
+        let circuit = Circuit::<FieldElement>::from_str(src).unwrap();
+        let acir_opcode_positions = vec![10, 11, 12, 13, 14];
+        let (optimized_circuit, new_positions) = MergeExpressionsOptimizer::new()
+            .eliminate_intermediate_variable(circuit, acir_opcode_positions);
+        assert_circuit_snapshot!(optimized_circuit, @r"
+        private parameters: [w0]
+        public parameters: []
+        return values: [w3]
+        BLACKBOX::RANGE input: w0, bits: 8
+        ASSERT w3 = w0 + 6
+        BLACKBOX::RANGE input: w3, bits: 8
+        ");
+        assert_eq!(new_positions, vec![10, 13, 14]);
     }
 
     #[test]
