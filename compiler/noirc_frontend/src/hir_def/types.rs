@@ -1074,6 +1074,12 @@ impl<T> Shared<T> {
         }
     }
 
+    /// Mutably borrows the value if no other handle to it exists.
+    pub(crate) fn get_mut(&mut self) -> Option<&mut T> {
+        let lock = Arc::get_mut(&mut self.0)?;
+        Some(lock.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
     /// Takes the value, cloning it only if other handles to it remain.
     pub(crate) fn unwrap_or_clone(self) -> T
     where

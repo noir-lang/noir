@@ -36,6 +36,21 @@ impl ValueCell {
         self.0.borrow_mut()
     }
 
+    /// Makes this handle, and those of every tuple element and struct field nested in its value,
+    /// the only handle to its storage, so writes through it are observed by no other handle.
+    ///
+    /// Storage that no other handle refers to is kept as it is: nothing else can observe it, so
+    /// it is indistinguishable from a fresh copy.
+    pub(in crate::hir::comptime) fn make_unique(&mut self) {
+        if let Some(value) = self.0.get_mut() {
+            value.make_cells_unique();
+        } else {
+            let mut value = self.borrow().clone();
+            value.make_cells_unique();
+            *self = ValueCell::new(value);
+        }
+    }
+
     /// Takes the contained value, cloning it only if other handles to it remain.
     pub(in crate::hir::comptime) fn unwrap_or_clone(self) -> Value {
         self.0.unwrap_or_clone()
