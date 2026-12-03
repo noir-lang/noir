@@ -1,6 +1,7 @@
 use acvm::acir::brillig::Opcode as BrilligOpcode;
 use acvm::acir::brillig::lengths::SemanticLength;
 use acvm::acir::circuit::ErrorSelector;
+use indexmap::IndexMap;
 use iter_extended::vecmap;
 use noirc_errors::call_stack::CallStackId;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
@@ -70,13 +71,15 @@ pub struct BrilligArtifact<F> {
     unresolved_jumps: Vec<(JumpInstructionPosition, UnresolvedJumpLocation)>,
     /// A map of labels to their position in byte code.
     pub(crate) labels: HashMap<Label, OpcodeLocation>,
-    /// Set of labels which are external to the bytecode.
+    /// Labels which are external to the bytecode, each with the positions of the calls to it.
     ///
     /// This will most commonly contain the labels of functions
     /// which are defined in other bytecode, that this bytecode has called.
+    /// The labels are in the order of their first call, so that functions are linked
+    /// in the order in which they are first called.
     /// TODO: perhaps we should combine this with the `unresolved_jumps` field
     /// TODO: and have an enum which indicates whether the jump is internal or external
-    unresolved_external_call_labels: Vec<(JumpInstructionPosition, Label)>,
+    unresolved_external_call_labels: IndexMap<Label, Vec<JumpInstructionPosition>>,
     /// Maps the opcodes that are associated with a callstack to it.
     locations: BTreeMap<OpcodeLocation, CallStackId>,
     /// The current call stack. All opcodes that are pushed will be associated with this call stack.
@@ -105,8 +108,12 @@ impl<F: std::fmt::Display> std::fmt::Display for BrilligArtifact<F> {
         let unresolved_jumps = self
             .unresolved_jumps
             .iter()
-            .chain(self.unresolved_external_call_labels.iter())
             .map(|(loc, label)| (*loc, label))
+            .chain(
+                self.unresolved_external_call_labels
+                    .iter()
+                    .flat_map(|(label, locs)| locs.iter().map(move |loc| (*loc, label))),
+            )
             .collect::<HashMap<_, _>>();
 
         let unresolved_jump_destinations = unresolved_jumps.values().collect::<HashSet<_>>();
@@ -274,7 +281,7 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
 
     /// Gets the first unresolved function call of this artifact.
     pub(crate) fn first_unresolved_function_call(&self) -> Option<Label> {
-        self.unresolved_external_call_labels.first().map(|(_, label)| label.clone())
+        self.unresolved_external_call_labels.keys().next().cloned()
     }
 
     /// Link with an external brillig artifact called from this artifact.
@@ -283,35 +290,40 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
     /// account for the fact that it is being appended to the end of this
     /// Brillig artifact (self).
     pub(crate) fn link_with(&mut self, obj: &BrilligArtifact<F>) {
+        let offset = self.index_of_next_opcode();
+
         // Add the unresolved jumps of the linked function to this artifact.
-        self.add_unresolved_jumps_and_calls(obj);
+        self.add_unresolved_jumps_and_labels(obj, offset);
 
         for (error_selector, error_type) in &obj.error_types {
             self.error_types.insert(*error_selector, error_type.clone());
         }
 
-        self.byte_code.append(&mut obj.byte_code.clone());
+        self.byte_code.extend_from_slice(&obj.byte_code);
 
-        // Remove all resolved external calls and transform them to jumps
-        let is_resolved = |label: &Label| self.labels.contains_key(label);
-
-        let resolved_external_calls = self
-            .unresolved_external_call_labels
-            .iter()
-            .filter(|(_, label)| is_resolved(label))
-            .cloned()
-            .collect::<Vec<_>>();
-
-        for resolved_external_call in resolved_external_calls {
-            self.unresolved_jumps.push(resolved_external_call);
+        // External calls to a label which is now part of this artifact become jumps to resolve.
+        // Only the labels of `obj` can be newly placed, so only their calls are looked up.
+        for label in obj.labels.keys() {
+            if let Some(positions) = self.unresolved_external_call_labels.shift_remove(label) {
+                self.unresolved_jumps
+                    .extend(positions.into_iter().map(|position| (position, label.clone())));
+            }
         }
-
-        self.unresolved_external_call_labels.retain(|(_, label)| !is_resolved(label));
+        for (label, positions) in &obj.unresolved_external_call_labels {
+            let positions = positions.iter().map(|position| position + offset);
+            if self.labels.contains_key(label) {
+                self.unresolved_jumps.extend(positions.map(|position| (position, label.clone())));
+            } else {
+                self.unresolved_external_call_labels
+                    .entry(label.clone())
+                    .or_default()
+                    .extend(positions);
+            }
+        }
     }
 
-    /// Adds unresolved jumps & function calls from another artifact offset by the current opcode count in the artifact.
-    fn add_unresolved_jumps_and_calls(&mut self, obj: &BrilligArtifact<F>) {
-        let offset = self.index_of_next_opcode();
+    /// Adds unresolved jumps, labels and call stacks from another artifact, offset by `offset`.
+    fn add_unresolved_jumps_and_labels(&mut self, obj: &BrilligArtifact<F>, offset: usize) {
         for (jump_position, jump_location) in &obj.unresolved_jumps {
             self.unresolved_jumps.push((jump_position + offset, jump_location.clone()));
         }
@@ -319,11 +331,6 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
         for (label_id, position_in_bytecode) in &obj.labels {
             let old_value = self.labels.insert(label_id.clone(), position_in_bytecode + offset);
             assert!(old_value.is_none(), "overwriting label {label_id} {old_value:?}");
-        }
-
-        for (position_in_bytecode, label_id) in &obj.unresolved_external_call_labels {
-            self.unresolved_external_call_labels
-                .push((position_in_bytecode + offset, label_id.clone()));
         }
 
         for (position_in_bytecode, call_stack) in &obj.locations {
@@ -410,7 +417,8 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
             "expected a call instruction, but found {call_instruction:?}"
         );
 
-        self.unresolved_external_call_labels.push((self.index_of_next_opcode(), destination));
+        let position = self.index_of_next_opcode();
+        self.unresolved_external_call_labels.entry(destination).or_default().push(position);
         self.push_opcode(call_instruction);
     }
 

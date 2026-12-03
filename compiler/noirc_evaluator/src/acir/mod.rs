@@ -161,7 +161,7 @@ impl<'a> Context<'a> {
         mut self,
         ssa: &Ssa,
         function: &Function,
-    ) -> Result<Option<GeneratedAcir<FieldElement>>, RuntimeError> {
+    ) -> Result<GeneratedAcir<FieldElement>, RuntimeError> {
         self.acir_context.set_call_stack_helper(self.brillig.call_stacks().clone());
         match function.runtime() {
             RuntimeType::Acir(inline_type) => {
@@ -186,14 +186,11 @@ impl<'a> Context<'a> {
                     InlineType::Fold => {}
                 }
                 // We only want to convert entry point functions. This being `main` and those marked with `InlineType::Fold`
-                Ok(Some(self.convert_acir_main(function, ssa)?))
+                self.convert_acir_main(function, ssa)
             }
             RuntimeType::Brillig(_) => {
-                if function.id() == ssa.main_id {
-                    Ok(Some(self.convert_brillig_main(function)?))
-                } else {
-                    Ok(None)
-                }
+                assert_eq!(function.id(), ssa.main_id, "only a Brillig `main` produces ACIR");
+                self.convert_brillig_main(function)
             }
         }
     }
@@ -205,8 +202,8 @@ impl<'a> Context<'a> {
     ) -> Result<GeneratedAcir<FieldElement>, RuntimeError> {
         let dfg = &main_func.dfg;
         let entry_block = &dfg[main_func.entry_block()];
-        self.acir_context.acir_ir.input_witnesses =
-            self.convert_ssa_block_params(entry_block.parameters(), dfg)?;
+        let input_witnesses = self.convert_ssa_block_params(entry_block.parameters(), dfg)?;
+        self.acir_context.set_input_witnesses(input_witnesses);
 
         let num_return_witnesses = dfg.get_num_return_witnesses(main_func)?;
 
@@ -300,7 +297,8 @@ impl<'a> Context<'a> {
         })?;
         let arguments = self.gen_brillig_parameters(dfg[main_func.entry_block()].parameters(), dfg);
 
-        self.acir_context.acir_ir.input_witnesses = self.acir_context.extract_witnesses(&inputs);
+        let input_witnesses = self.acir_context.extract_witnesses(&inputs);
+        self.acir_context.set_input_witnesses(input_witnesses);
         let returns = main_func.returns().unwrap_or_default();
 
         // Check the flattened size of return values to avoid OOM during Brillig entry point generation

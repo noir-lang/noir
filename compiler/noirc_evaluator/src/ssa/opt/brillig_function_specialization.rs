@@ -233,34 +233,23 @@ fn substitute_constants(
 }
 
 /// Run lightweight per-function optimization passes on the clone.
-fn optimize_clone(
-    function: &mut Function,
-    constant_folding_max_iter: usize,
-    all_functions: &BTreeMap<FunctionId, Function>,
-) {
+fn optimize_clone(function: &mut Function, constant_folding_max_iter: usize) {
     use crate::ssa::interpreter::{Interpreter, InterpreterOptions};
+
+    assert!(function.runtime().is_brillig(), "only Brillig functions are specialized");
 
     // Simplify CFG: fold constant jmpifs, merge blocks.
     function.simplify_function();
 
     // Constant folding: propagate the substituted constants.
-    let brillig_functions: BTreeMap<FunctionId, Function> = all_functions
-        .iter()
-        .filter(|(_, func)| func.runtime().is_brillig())
-        .map(|(id, func)| (*id, func.clone()))
-        .collect();
-
+    // Constant folding never evaluates calls with the interpreter in a Brillig function,
+    // so the interpreter needs no functions and no globals.
+    let no_functions = BTreeMap::new();
     let mut interpreter = Interpreter::new_from_functions(
-        &brillig_functions,
-        InterpreterOptions {
-            no_foreign_calls: true,
-            step_limit: Some(10_000_000),
-            ..Default::default()
-        },
+        &no_functions,
+        InterpreterOptions { no_foreign_calls: true, ..Default::default() },
         std::io::empty(),
     );
-    interpreter.interpret_globals().expect("ICE: Interpreter failed to interpret globals");
-
     function.constant_fold(false, constant_folding_max_iter, &mut interpreter);
 
     // Simplify CFG again after folding to merge any newly-dead blocks.
@@ -307,7 +296,7 @@ fn create_specialized_clones(
             substitute_constants(&mut clone, &key.constants);
 
             // Run per-function optimization passes on the clone.
-            optimize_clone(&mut clone, constant_folding_max_iter, &ssa.functions);
+            optimize_clone(&mut clone, constant_folding_max_iter);
 
             let specialized_cost = clone.cost();
             let savings_percent = if original_cost > specialized_cost {
