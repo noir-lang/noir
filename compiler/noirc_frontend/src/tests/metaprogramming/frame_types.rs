@@ -553,3 +553,102 @@ fn type_value_result() {
     "#;
     check(src);
 }
+
+// The cases below solve nothing at runtime: each type a generic function sees comes from the
+// bindings of its generics, which can be type variables bound by type checking.
+
+#[test]
+fn generic_bound_to_a_bound_type_variable() {
+    // `T` is bound to the type variable `y`'s type was inferred as, which type checking bound to
+    // `u8`.
+    let src = r#"
+    comptime fn wrap<T>(x: T) -> Wrap<[T; 1]> {
+        Wrap { inner: [x] }
+    }
+    comptime fn length<let N: u32>(_x: [u8; N]) -> u32 {
+        N
+    }
+    fn main() {
+        comptime {
+            let y = 1;
+            let _: u8 = y;
+            let w = wrap(y);
+            assert(type_of(w).eq(quote { Wrap<[u8; 1]> }.as_type()));
+            assert(type_of(w.inner).eq(quote { [u8; 1] }.as_type()));
+            assert(length(w.inner) == 1);
+        }
+    }
+    "#;
+    check(src);
+}
+
+#[test]
+fn generic_rebound_across_calls() {
+    // Each call binds `T` again, to a type that mentions the caller's own `T`.
+    let src = r#"
+    comptime fn inner<T>(x: T) -> [T; 1] {
+        [x]
+    }
+    comptime fn outer<U>(x: U) -> [[U; 1]; 1] {
+        [inner(x)]
+    }
+    comptime fn nested<T>(x: T, n: u32) -> Type {
+        if n == 0 { type_of([x]) } else { nested([x], n - 1) }
+    }
+    fn main() {
+        comptime {
+            assert(type_of(outer(1 as u8)).eq(quote { [[u8; 1]; 1] }.as_type()));
+            assert(type_of(outer(true)).eq(quote { [[bool; 1]; 1] }.as_type()));
+            assert(nested(1 as u8, 2).eq(quote { [[[u8; 1]; 1]; 1] }.as_type()));
+            assert(nested(true, 0).eq(quote { [bool; 1] }.as_type()));
+        }
+    }
+    "#;
+    check(src);
+}
+
+#[test]
+fn closure_created_under_a_generic() {
+    // The closure is created where `T` is bound and called from a frame that binds other
+    // generics.
+    let src = r#"
+    comptime fn apply<R, Env>(f: fn[Env]() -> R) -> R {
+        f()
+    }
+    comptime fn closure_type<T>(x: T) -> Type {
+        let f = || [x];
+        type_of(f)
+    }
+    comptime fn result_type<T>(x: T) -> Type {
+        let f = || Wrap { inner: [x] };
+        type_of(apply(f))
+    }
+    fn main() {
+        comptime {
+            let y: u8 = 1;
+            let g = || [y];
+            assert(closure_type(y).eq(type_of(g)));
+            assert(result_type(y).eq(quote { Wrap<[u8; 1]> }.as_type()));
+            assert(result_type(true).eq(quote { Wrap<[bool; 1]> }.as_type()));
+        }
+    }
+    "#;
+    check(src);
+}
+
+#[test]
+fn alias_of_a_generic() {
+    let src = r#"
+    type Pair<T> = Wrap<[T; 2]>;
+    comptime fn pair<T>(x: T) -> Pair<T> {
+        let p: Pair<T> = Wrap { inner: [x, x] };
+        p
+    }
+    fn main() {
+        comptime {
+            assert(type_of(pair(1 as u8)).eq(quote { Wrap<[u8; 2]> }.as_type()));
+        }
+    }
+    "#;
+    check(src);
+}
