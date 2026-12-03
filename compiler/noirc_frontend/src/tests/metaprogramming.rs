@@ -1,6 +1,7 @@
 mod comptime_for;
 mod frame_types;
 mod skip_interpreter_on_fail;
+mod trait_method_metas;
 
 use crate::{
     elaborator::UnstableFeature,

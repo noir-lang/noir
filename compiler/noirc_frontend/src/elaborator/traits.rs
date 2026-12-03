@@ -204,6 +204,7 @@ use crate::{
 
 use super::{
     Elaborator,
+    deferred::TraitMethodMetasState,
     function::UnresolvedFunctionMeta,
     item_context::{GenericsContext, ImplContext, ItemContext, ModuleContext},
 };
@@ -1570,7 +1571,33 @@ impl Elaborator<'_> {
 
     /// Lazily resolves the metas of every method (declaration and impl) of the
     /// given trait.
+    ///
+    /// Comptime code calls this for every trait item it evaluates, so a trait whose metas were
+    /// all resolved is skipped until something could have added an unresolved one: see
+    /// [`TraitMethodMetasState`].
     pub(crate) fn resolve_trait_method_metas_for(&mut self, trait_id: TraitId) {
+        let state = self.trait_method_metas_state(trait_id);
+        if self.session.deferred.resolved_trait_method_metas.get(&trait_id) == Some(&state) {
+            return;
+        }
+
+        self.resolve_trait_method_metas_uncached(trait_id);
+
+        // Resolving a meta can run comptime code that registers new functions or impls, which
+        // this pass may have missed. Only a pass that ran in a single state covers that state.
+        if self.trait_method_metas_state(trait_id) == state {
+            self.session.deferred.resolved_trait_method_metas.insert(trait_id, state);
+        }
+    }
+
+    fn trait_method_metas_state(&self, trait_id: TraitId) -> TraitMethodMetasState {
+        let impl_count =
+            self.interner.trait_implementations_by_trait_id.get(&trait_id).map_or(0, Vec::len);
+        let meta_registrations = self.session.deferred.function_metas.registrations();
+        TraitMethodMetasState { impl_count, meta_registrations }
+    }
+
+    fn resolve_trait_method_metas_uncached(&mut self, trait_id: TraitId) {
         // Resolve the trait method declarations.
         let trait_method_func_ids: Vec<FuncId> =
             self.interner.get_trait(trait_id).method_ids.values().copied().collect();
