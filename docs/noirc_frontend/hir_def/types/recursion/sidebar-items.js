@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["DataTypeGenerics"],"struct":["TypeRecursionContext","VisitedTypes"]};
+window.SIDEBAR_ITEMS = {"enum":["DataTypeGenerics","TrackedKind"],"struct":["TrackedItem","TypeRecursionContext","VisitedTypes"]};
