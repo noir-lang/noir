@@ -17,6 +17,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use rustc_hash::FxHashMap as HashMap;
+
 use super::{enums::UnresolvedEnumVariants, function::UnresolvedFunctionMeta};
 use crate::{
     Type, TypeVariableId,
@@ -29,12 +31,25 @@ use crate::{
 
 /// Items of one kind registered for deferred resolution, keyed so that a lazy read can find one
 /// entry and a drain can walk them all in key order.
-pub(crate) struct Deferred<K, V>(BTreeMap<K, V>);
+pub(crate) struct Deferred<K, V> {
+    entries: BTreeMap<K, V>,
+
+    /// How many times [`Self::register`] has been called. Entries only leave the map otherwise,
+    /// so a key seen to be absent stays absent for as long as this count is unchanged.
+    registrations: u64,
+}
 
 impl<K: Ord + Copy, V> Deferred<K, V> {
     /// Records `value` as needing resolution later.
     pub(crate) fn register(&mut self, key: K, value: V) {
-        self.0.insert(key, value);
+        self.registrations += 1;
+        self.entries.insert(key, value);
+    }
+
+    /// The number of [`Self::register`] calls so far. While it is unchanged, no key has been
+    /// added to the map.
+    pub(crate) fn registrations(&self) -> u64 {
+        self.registrations
     }
 
     /// Removes the entry for `key`, returning it if this is the first time it has been claimed.
@@ -43,12 +58,12 @@ impl<K: Ord + Copy, V> Deferred<K, V> {
     /// breaks cycles: a key currently being resolved is no longer in the map, so a read of it from
     /// within its own resolution finds nothing instead of recurring.
     pub(crate) fn take(&mut self, key: &K) -> Option<V> {
-        self.0.remove(key)
+        self.entries.remove(key)
     }
 
     /// Removes and returns the lowest-keyed entry, for draining in declaration order.
     pub(crate) fn take_first(&mut self) -> Option<V> {
-        self.0.pop_first().map(|(_, value)| value)
+        self.entries.pop_first().map(|(_, value)| value)
     }
 
     /// The keys registered right now, to be passed back to [`Self::keys_except`] later so that a
@@ -57,7 +72,7 @@ impl<K: Ord + Copy, V> Deferred<K, V> {
     where
         K: std::hash::Hash,
     {
-        self.0.keys().copied().collect()
+        self.entries.keys().copied().collect()
     }
 
     /// The keys to drain: everything registered except `skip`, in key order.
@@ -68,13 +83,13 @@ impl<K: Ord + Copy, V> Deferred<K, V> {
     where
         K: std::hash::Hash,
     {
-        self.0.keys().copied().filter(|key| !skip.contains(key)).collect()
+        self.entries.keys().copied().filter(|key| !skip.contains(key)).collect()
     }
 }
 
 impl<K, V> Default for Deferred<K, V> {
     fn default() -> Self {
-        Self(BTreeMap::new())
+        Self { entries: BTreeMap::new(), registrations: 0 }
     }
 }
 
@@ -138,6 +153,24 @@ pub(super) struct DeferredItems {
 
     /// Trait bookkeeping that cannot run until the drains above have resolved the metas it reads.
     pub(super) trait_work: PendingTraitWork,
+
+    /// For each trait whose method metas were all found resolved, the state in which they were:
+    /// see [`TraitMethodMetasState`].
+    pub(super) resolved_trait_method_metas: HashMap<TraitId, TraitMethodMetasState>,
+}
+
+/// What can bring an unresolved meta into the methods of a trait or of its impls.
+///
+/// The trait's own method ids are fixed when the trait is collected, and an impl's method ids
+/// when the impl is added to the interner; a trait's impl list only grows. A function meta
+/// leaves [`DeferredItems::function_metas`] when it is resolved and only enters it by being
+/// registered. So once every method of a trait and of its impls is absent from that map, one is
+/// pending again only after a new impl of the trait, counted by `impl_count`, or a new
+/// registration, counted by `meta_registrations`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TraitMethodMetasState {
+    pub(super) impl_count: usize,
+    pub(super) meta_registrations: u64,
 }
 
 /// What resolving one of a trait impl's associated types or constants needs: the impl's own
