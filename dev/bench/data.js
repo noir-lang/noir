@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796395023839,
+  "lastUpdate": 1796395077244,
   "repoUrl": "https://github.com/noir-lang/noir",
   "entries": {
     "Compilation Memory": [
@@ -25701,48 +25701,6 @@ window.BENCHMARK_DATA = {
             "username": "web-flow"
           },
           "distinct": false,
-          "id": "4e448b628ee1fc3ef2acc11edbce9dfce5c989ea",
-          "message": "fix(ssa): compare semi-flattened index against semi-flattened length in array_set merge (#14183)",
-          "timestamp": "2026-11-18T12:21:00Z",
-          "tree_id": "6b33bf1d869afdb1b0390ba03cf6403a2bfe8c6e",
-          "url": "https://github.com/noir-lang/noir/commit/4e448b628ee1fc3ef2acc11edbce9dfce5c989ea"
-        },
-        "date": 1795005761388,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "purely_sequential_opcodes",
-            "value": 126290,
-            "range": "± 367",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_opcodes",
-            "value": 112851,
-            "range": "± 1139",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_batch_inversion_opcodes",
-            "value": 3042385,
-            "range": "± 11371",
-            "unit": "ns/iter"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
-            "email": "49558828+AztecBot@users.noreply.github.com",
-            "name": "Aztec Bot",
-            "username": "AztecBot"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
           "id": "b7cab6ae9f4d2aff033f0502ebe855dad8aa7d79",
           "message": "chore(frontend): make the type-checked context Send + Sync (#14180)",
           "timestamp": "2026-11-18T13:41:12Z",
@@ -27784,6 +27742,48 @@ window.BENCHMARK_DATA = {
             "name": "perfectly_parallel_batch_inversion_opcodes",
             "value": 2216194,
             "range": "± 10370",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "15848336+TomAFrench@users.noreply.github.com",
+            "name": "Tom French",
+            "username": "TomAFrench"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dffef571e9c6a6352040979b0876dd9d5a91dc15",
+          "message": "chore(frontend): substitute and follow comptime types in one walk (#14272)",
+          "timestamp": "2026-12-04T12:22:08Z",
+          "tree_id": "cab89f9f269bd47962fe021c146f6f924c284029",
+          "url": "https://github.com/noir-lang/noir/commit/dffef571e9c6a6352040979b0876dd9d5a91dc15"
+        },
+        "date": 1796395073686,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "purely_sequential_opcodes",
+            "value": 157751,
+            "range": "± 685",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_opcodes",
+            "value": 128568,
+            "range": "± 442",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_batch_inversion_opcodes",
+            "value": 2210349,
+            "range": "± 11193",
             "unit": "ns/iter"
           }
         ]
