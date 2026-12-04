@@ -887,19 +887,20 @@ impl Value {
     ///
     /// All references are shared by default but when we have `let mut foo = Struct { .. }` in
     /// code, we don't want moving it: `let mut bar = foo;` to refer to the same references.
-    /// This function will copy them so that mutating the fields of `foo` will not mutate `bar`.
-    pub(crate) fn move_struct(self) -> Value {
+    /// This function copies every field that another value shares so that mutating the fields of
+    /// `foo` will not mutate `bar`.
+    pub(crate) fn move_struct(mut self) -> Value {
+        self.make_cells_unique();
+        self
+    }
+
+    /// Gives every tuple element and struct field nested in this value a cell that no other
+    /// value refers to. See [`ValueCell::make_unique`].
+    pub(super) fn make_cells_unique(&mut self) {
         match self {
-            Value::Tuple(fields) => Value::Tuple(vecmap(fields, |field| {
-                ValueCell::new(field.unwrap_or_clone().move_struct())
-            })),
-            Value::Struct(fields, typ) => {
-                let fields = fields.into_iter().map(|(name, field)| {
-                    (name, ValueCell::new(field.unwrap_or_clone().move_struct()))
-                });
-                Value::Struct(fields.collect(), typ)
-            }
-            other => other,
+            Value::Tuple(fields) => fields.iter_mut().for_each(ValueCell::make_unique),
+            Value::Struct(fields, _) => fields.values_mut().for_each(ValueCell::make_unique),
+            _ => (),
         }
     }
 }

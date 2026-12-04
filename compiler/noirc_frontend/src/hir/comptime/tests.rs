@@ -546,3 +546,264 @@ fn main() {
         assert_eq!(errors.len(), 1, "Expected exactly one error");
     });
 }
+
+/// Interprets `main`, which must return an array of `u32`s, and returns its elements.
+fn interpret_u32_array(src: &str) -> Vec<u32> {
+    match interpret(src) {
+        Value::Array(elements, _) => elements
+            .into_iter()
+            .map(|element| match element {
+                Value::Integer(super::Integer::U32(value)) => value,
+                other => panic!("Expected a u32 array element, found {other:?}"),
+            })
+            .collect(),
+        other => panic!("Expected an array, found {other:?}"),
+    }
+}
+
+/// Prefixes `main` with the definitions shared by the aggregate value-semantics tests.
+///
+/// `flatten` lists every leaf of an `Outer` so a test can compare whole values.
+fn aggregates_program(main: &str) -> String {
+    let definitions = "
+        struct Inner { v: u32 }
+        struct Outer { a: u32, inner: Inner, arr: [Inner; 2], pair: (u32, Inner) }
+
+        comptime fn outer() -> Outer {
+            Outer {
+                a: 1,
+                inner: Inner { v: 2 },
+                arr: [Inner { v: 3 }, Inner { v: 4 }],
+                pair: (5, Inner { v: 6 }),
+            }
+        }
+
+        comptime fn flatten(o: Outer) -> [u32; 6] {
+            [o.a, o.inner.v, o.arr[0].v, o.arr[1].v, o.pair.0, o.pair.1.v]
+        }
+
+        comptime fn flatten2(x: Outer, y: Outer) -> [u32; 12] {
+            let x = flatten(x);
+            let y = flatten(y);
+            let mut result = [0; 12];
+            for i in 0..6 {
+                result[i] = x[i];
+                result[i + 6] = y[i];
+            }
+            result
+        }
+    ";
+    format!("{definitions}\n{main}")
+}
+
+#[test]
+fn mutating_copy_of_struct_does_not_affect_original() {
+    let program = aggregates_program(
+        "comptime fn main() -> pub [u32; 12] {
+            let original = outer();
+            let mut copy = original;
+            copy.a = 10;
+            copy.inner.v = 20;
+            copy.arr[0].v = 30;
+            copy.pair.0 = 50;
+            copy.pair.1.v = 60;
+            flatten2(original, copy)
+        }",
+    );
+    assert_eq!(
+        interpret_u32_array(&program),
+        [1, 2, 3, 4, 5, 6, 10, 20, 30, 4, 50, 60],
+        "the original's leaves, then the copy's"
+    );
+}
+
+#[test]
+fn mutating_struct_does_not_affect_earlier_copies() {
+    let program = aggregates_program(
+        "comptime fn main() -> pub [u32; 14] {
+            let mut original = outer();
+            let copy = original;
+            let inner_copy = original.inner;
+            let pair_copy = original.pair;
+            original.inner.v = 20;
+            original.pair.1.v = 60;
+            original.arr[1].v = 40;
+            let both = flatten2(original, copy);
+            let mut result = [0; 14];
+            for i in 0..12 {
+                result[i] = both[i];
+            }
+            result[12] = inner_copy.v;
+            result[13] = pair_copy.1.v;
+            result
+        }",
+    );
+    assert_eq!(
+        interpret_u32_array(&program),
+        [1, 20, 3, 40, 5, 60, 1, 2, 3, 4, 5, 6, 2, 6],
+        "the original's leaves, then the copy's, then the copied `inner` and `pair`"
+    );
+}
+
+#[test]
+fn reassigning_whole_struct_updates_field_references_but_not_copies() {
+    let program = aggregates_program(
+        "comptime fn main() -> pub [u32; 4] {
+            let mut original = outer();
+            let copy = original;
+            let reference = &mut original.inner.v;
+            let mut replacement = outer();
+            replacement.inner.v = 20;
+            original = replacement;
+            replacement.inner.v = 30;
+            [*reference, original.inner.v, copy.inner.v, replacement.inner.v]
+        }",
+    );
+    assert_eq!(interpret_u32_array(&program), [20, 20, 2, 30]);
+}
+
+#[test]
+fn mutation_through_mutable_references_to_structs() {
+    let program = aggregates_program(
+        "comptime fn bump(o: &mut Outer) {
+            o.inner.v += 100;
+            o.pair.1.v += 100;
+            o.arr[0].v += 100;
+        }
+
+        comptime fn bump_inner(inner: &mut Inner) {
+            inner.v += 1000;
+        }
+
+        comptime fn main() -> pub [u32; 12] {
+            let mut original = outer();
+            let copy = original;
+            bump(&mut original);
+            bump_inner(&mut original.inner);
+            let field = &mut original.pair.1;
+            field.v += 1000;
+            let leaf = &mut original.pair.0;
+            *leaf = 7;
+            let reference = &mut original;
+            let deref_copy = *reference;
+            reference.a = 9;
+            let _ = deref_copy;
+            flatten2(original, copy)
+        }",
+    );
+    assert_eq!(
+        interpret_u32_array(&program),
+        [9, 1102, 103, 4, 7, 1106, 1, 2, 3, 4, 5, 6],
+        "the mutated struct's leaves, then those of a copy taken before the mutations"
+    );
+}
+
+#[test]
+fn copy_of_dereferenced_struct_is_independent() {
+    let program = aggregates_program(
+        "comptime fn main() -> pub [u32; 12] {
+            let mut original = outer();
+            let reference = &mut original;
+            let mut copy = *reference;
+            copy.inner.v = 20;
+            reference.pair.1.v = 60;
+            flatten2(original, copy)
+        }",
+    );
+    assert_eq!(interpret_u32_array(&program), [1, 2, 3, 4, 5, 60, 1, 20, 3, 4, 5, 6]);
+}
+
+#[test]
+fn closure_captures_struct_by_value() {
+    let program = aggregates_program(
+        "comptime fn main() -> pub [u32; 5] {
+            let mut original = outer();
+            let read = || original.inner.v;
+            let modify = || {
+                let mut captured = original;
+                captured.inner.v = 30;
+                captured.inner.v
+            };
+            let take = |mut o: Outer| {
+                o.inner.v = 40;
+                o
+            };
+            original.inner.v = 20;
+            let taken = take(original);
+            [read(), modify(), original.inner.v, taken.inner.v, read()]
+        }",
+    );
+    assert_eq!(interpret_u32_array(&program), [2, 30, 20, 40, 2]);
+}
+
+#[test]
+fn arrays_of_structs_updated_in_a_loop() {
+    let program = "
+        struct Inner { v: u32 }
+
+        comptime fn main() -> pub [u32; 9] {
+            let mut array = [Inner { v: 0 }; 3];
+            let copy = array;
+            for i in 0..3 {
+                array[i].v += i + 1;
+                let mut element = array[i];
+                element.v = 100;
+                let _ = element;
+            }
+            let mut repeated = [array[0]; 3];
+            for i in 0..3 {
+                repeated[i].v *= (i + 2);
+            }
+            [
+                array[0].v, array[1].v, array[2].v,
+                copy[0].v, copy[1].v, copy[2].v,
+                repeated[0].v, repeated[1].v, repeated[2].v,
+            ]
+        }";
+    assert_eq!(interpret_u32_array(program), [1, 2, 3, 0, 0, 0, 2, 3, 4]);
+}
+
+#[test]
+fn structs_passed_to_and_returned_from_functions() {
+    let program = aggregates_program(
+        "comptime fn modify(mut o: Outer) -> Outer {
+            o.inner.v = 20;
+            o.pair.1.v = 60;
+            o
+        }
+
+        comptime fn identity(o: Outer) -> Outer {
+            o
+        }
+
+        comptime fn main() -> pub [u32; 12] {
+            let original = outer();
+            let modified = modify(original);
+            let mut returned = identity(original);
+            returned.inner.v = 200;
+            returned.arr[1].v = 400;
+            let _ = modified;
+            flatten2(original, returned)
+        }",
+    );
+    assert_eq!(interpret_u32_array(&program), [1, 2, 3, 4, 5, 6, 1, 200, 3, 400, 5, 6]);
+}
+
+#[test]
+fn struct_returned_from_function_keeps_callers_copy_independent() {
+    let program = aggregates_program(
+        "comptime fn modify(mut o: Outer) -> Outer {
+            o.inner.v = 20;
+            o
+        }
+
+        comptime fn main() -> pub [u32; 12] {
+            let original = outer();
+            let mut modified = modify(original);
+            let alias = &mut modified.pair.1;
+            alias.v = 60;
+            flatten2(original, modified)
+        }",
+    );
+    assert_eq!(interpret_u32_array(&program), [1, 2, 3, 4, 5, 6, 1, 20, 3, 4, 5, 60]);
+}
