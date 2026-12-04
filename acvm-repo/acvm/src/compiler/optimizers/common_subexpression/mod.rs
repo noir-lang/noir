@@ -71,7 +71,6 @@ use acir::{
     },
     native_types::{Expression, Witness},
 };
-use indexmap::IndexMap;
 
 mod csat;
 mod merge_expressions;
@@ -178,7 +177,7 @@ fn transform_internal_once<F: AcirField>(
     let mut next_witness_index = max_witness(&acir).witness_index() + 1;
     // maps a normalized expression to the intermediate variable which represents the expression, along with its 'norm'
     // the 'norm' is simply the value of the first non-zero coefficient in the expression, taken from the linear terms, or quadratic terms if there is none.
-    let mut intermediate_variables: IndexMap<Expression<F>, (F, Witness)> = IndexMap::new();
+    let mut intermediate_variables = csat::IntermediateVariables::<F>::default();
     for (index, opcode) in acir.opcodes.into_iter().enumerate() {
         match opcode {
             Opcode::AssertZero(arith_expr) => {

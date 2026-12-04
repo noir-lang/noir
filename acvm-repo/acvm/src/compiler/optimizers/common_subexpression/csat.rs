@@ -4,10 +4,16 @@ use acir::{
     AcirField,
     native_types::{Expression, Witness},
 };
-use indexmap::IndexMap;
+use indexmap::{IndexMap, map::Entry};
+use rustc_hash::FxBuildHasher;
 
 use super::InverseCache;
 use crate::compiler::simulator::unresolved_witnesses;
+
+/// The intermediate variables created so far, keyed by their normalized expression, with the
+/// coefficient each was created with. Iteration follows insertion order, which the transformed
+/// circuit depends on; the hasher only affects lookups.
+pub(crate) type IntermediateVariables<F> = IndexMap<Expression<F>, (F, Witness), FxBuildHasher>;
 
 /// Minimum width accepted by the `CSatTransformer`.
 pub(crate) const MIN_EXPRESSION_WIDTH: usize = 3;
@@ -90,7 +96,7 @@ impl<F: AcirField> CSatTransformer<F> {
     pub(crate) fn transform(
         &mut self,
         opcode: Expression<F>,
-        intermediate_variables: &mut IndexMap<Expression<F>, (F, Witness)>,
+        intermediate_variables: &mut IntermediateVariables<F>,
         num_witness: &mut u32,
     ) -> Expression<F> {
         // Here we create intermediate variables and constrain them to be equal to any subset of the polynomial that can be represented as a full opcode
@@ -133,7 +139,7 @@ impl<F: AcirField> CSatTransformer<F> {
     fn full_opcode_scan_optimization(
         &mut self,
         mut opcode: Expression<F>,
-        intermediate_variables: &mut IndexMap<Expression<F>, (F, Witness)>,
+        intermediate_variables: &mut IntermediateVariables<F>,
         num_witness: &mut u32,
     ) -> Expression<F> {
         // We pass around this intermediate variable IndexMap, so that we do not create intermediate variables that we have created before
@@ -291,25 +297,28 @@ impl<F: AcirField> CSatTransformer<F> {
     /// else, we return the cached witness along with the scaling factor so it is equal to the provided expression
     fn get_or_create_intermediate_var(
         &mut self,
-        intermediate_variables: &mut IndexMap<Expression<F>, (F, Witness)>,
+        intermediate_variables: &mut IntermediateVariables<F>,
         expr: Expression<F>,
         num_witness: &mut u32,
     ) -> (F, Witness) {
         let (k, normalized_expr) = self.normalize(expr);
 
-        if intermediate_variables.contains_key(&normalized_expr) {
-            let (l, iv) = intermediate_variables[&normalized_expr];
-            assert!(
-                l != F::zero(),
-                "get_or_create_intermediate_var: attempting to divide l by F::zero()"
-            );
-            (self.inverses.divide(k, l), iv)
-        } else {
-            let inter_var = Witness::new(*num_witness);
-            *num_witness += 1;
-            // Add intermediate opcode and variable to map
-            intermediate_variables.insert(normalized_expr, (k, inter_var));
-            (F::one(), inter_var)
+        match intermediate_variables.entry(normalized_expr) {
+            Entry::Occupied(entry) => {
+                let (l, iv) = *entry.get();
+                assert!(
+                    l != F::zero(),
+                    "get_or_create_intermediate_var: attempting to divide l by F::zero()"
+                );
+                (self.inverses.divide(k, l), iv)
+            }
+            Entry::Vacant(entry) => {
+                let inter_var = Witness::new(*num_witness);
+                *num_witness += 1;
+                // Add intermediate opcode and variable to map
+                entry.insert((k, inter_var));
+                (F::one(), inter_var)
+            }
         }
     }
 
@@ -353,7 +362,7 @@ impl<F: AcirField> CSatTransformer<F> {
     fn partial_opcode_scan_optimization(
         &mut self,
         mut opcode: Expression<F>,
-        intermediate_variables: &mut IndexMap<Expression<F>, (F, Witness)>,
+        intermediate_variables: &mut IntermediateVariables<F>,
         num_witness: &mut u32,
     ) -> Expression<F> {
         // We will go for the easiest route, which is to convert all multiplications into additions using intermediate variables
@@ -489,10 +498,8 @@ mod tests {
         // a = b + c + d;
         let opcode_a = Expression::from_str(&format!("{a} - {b} - {c} - {d}")).unwrap();
 
-        let mut intermediate_variables: IndexMap<
-            Expression<FieldElement>,
-            (FieldElement, Witness),
-        > = IndexMap::new();
+        let mut intermediate_variables: IntermediateVariables<FieldElement> =
+            IntermediateVariables::default();
 
         let mut num_witness = 4;
 
@@ -536,10 +543,8 @@ mod tests {
         // a = b + c + d + e;
         let opcode_a = Expression::from_str(&format!("-{a} + {b} + {c} + {d} + {e}")).unwrap();
 
-        let mut intermediate_variables: IndexMap<
-            Expression<FieldElement>,
-            (FieldElement, Witness),
-        > = IndexMap::new();
+        let mut intermediate_variables: IntermediateVariables<FieldElement> =
+            IntermediateVariables::default();
 
         let mut num_witness = 4;
 
@@ -597,7 +602,7 @@ mod tests {
             q_c: FieldElement::zero(),
         };
 
-        let mut intermediate_variables = IndexMap::new();
+        let mut intermediate_variables = IntermediateVariables::default();
         intermediate_variables.insert(expr.clone(), (FieldElement::zero(), Witness(0)));
 
         let mut num_witness = 2;
@@ -638,7 +643,7 @@ mod tests {
                 q_c: FieldElement::zero(),
             };
 
-            let mut intermediate_variables = IndexMap::new();
+            let mut intermediate_variables = IntermediateVariables::default();
             let mut num_witness = 2;
             let mut optimizer = CSatTransformer::new(MIN_EXPRESSION_WIDTH);
 
@@ -675,10 +680,8 @@ mod tests {
         let e = Witness(4);
         let t = Witness(5);
 
-        let mut intermediate_variables: IndexMap<
-            Expression<FieldElement>,
-            (FieldElement, Witness),
-        > = IndexMap::new();
+        let mut intermediate_variables: IntermediateVariables<FieldElement> =
+            IntermediateVariables::default();
         let mut num_witness = 5;
 
         let mut optimizer = CSatTransformer::new(MIN_EXPRESSION_WIDTH);
@@ -737,10 +740,8 @@ mod tests {
             q_c: FieldElement::zero(),
         };
 
-        let mut intermediate_variables: IndexMap<
-            Expression<FieldElement>,
-            (FieldElement, Witness),
-        > = IndexMap::new();
+        let mut intermediate_variables: IntermediateVariables<FieldElement> =
+            IntermediateVariables::default();
         let mut num_witness = 8u32;
 
         let mut optimizer = CSatTransformer::new(MIN_EXPRESSION_WIDTH);
@@ -779,7 +780,7 @@ mod tests {
         opcode: Expression<FieldElement>,
         unsolvable: &[Witness],
     ) -> String {
-        let mut intermediate_variables = IndexMap::new();
+        let mut intermediate_variables = IntermediateVariables::default();
         let mut num_witness = 100u32;
         let mut optimizer = CSatTransformer::new(width);
         for witness in 0..num_witness {
@@ -841,7 +842,7 @@ mod tests {
     fn partial_opcode_scan_reuses_existing_intermediate_variables() {
         // Both opcodes start with the same solvable terms, so the second one reuses the
         // intermediate variables created for the first one.
-        let mut intermediate_variables = IndexMap::new();
+        let mut intermediate_variables = IntermediateVariables::default();
         let mut num_witness = 100u32;
         let mut optimizer = CSatTransformer::new(4);
         for witness in 0..10 {
@@ -890,10 +891,8 @@ mod tests {
             q_c: FieldElement::zero(),
         };
 
-        let mut intermediate_variables: IndexMap<
-            Expression<FieldElement>,
-            (FieldElement, Witness),
-        > = IndexMap::new();
+        let mut intermediate_variables: IntermediateVariables<FieldElement> =
+            IntermediateVariables::default();
 
         let mut num_witness = 4;
 
