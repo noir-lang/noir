@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["Deferred","DeferredItems","PendingTraitWork","PendingWhereClauseCheck","UnresolvedImplAssociatedType"]};
+window.SIDEBAR_ITEMS = {"struct":["Deferred","DeferredItems","PendingTraitWork","PendingWhereClauseCheck","TraitMethodMetasState","UnresolvedImplAssociatedType"]};
