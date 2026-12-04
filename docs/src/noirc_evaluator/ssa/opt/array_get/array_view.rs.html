@@ -67,10 +67,10 @@
 <a href=#67 id=67 data-nosnippet>67</a>            <span class="kw">return </span>ArrayView::from_make_array(elements.clone());
 <a href=#68 id=68 data-nosnippet>68</a>        }
 <a href=#69 id=69 data-nosnippet>69</a>
-<a href=#70 id=70 data-nosnippet>70</a>        <span class="kw">if let </span>Value::Param { typ: Type::Array(<span class="kw">_</span>, length), .. } = <span class="kw-2">&amp;</span>dfg[array] {
+<a href=#70 id=70 data-nosnippet>70</a>        <span class="kw">if let </span>Value::Param { typ: typ @ Type::Array(<span class="kw">_</span>, length), .. } = <span class="kw-2">&amp;</span>dfg[array] {
 <a href=#71 id=71 data-nosnippet>71</a>            <span class="kw">return </span>ArrayView {
 <a href=#72 id=72 data-nosnippet>72</a>                elements: OrdMap::new(),
-<a href=#73 id=73 data-nosnippet>73</a>                base: ArrayBase::ReadFrom { array, length: length.<span class="number">0 </span>},
+<a href=#73 id=73 data-nosnippet>73</a>                base: ArrayBase::ReadFrom { array, length: (<span class="kw-2">*</span>length * typ.element_size()).<span class="number">0 </span>},
 <a href=#74 id=74 data-nosnippet>74</a>            };
 <a href=#75 id=75 data-nosnippet>75</a>        }
 <a href=#76 id=76 data-nosnippet>76</a>
