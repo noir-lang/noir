@@ -1,4 +1,5 @@
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use rustc_hash::{FxHashSet as HashSet, FxHasher};
 
@@ -12,11 +13,27 @@ use crate::{
 /// Designed to be cloned at branching (e.g. when visiting fields of tuples, or recursing),
 /// so that types at the same level are counted separately. The only type recursion we want
 /// to prevent is cycles.
+///
+/// The tracked data types and aliases are the ones on the path from the root of the walk, so they
+/// are kept as a list shared with the contexts this one was cloned from: cloning is a reference
+/// count increment, and a lookup compares against the few items on the path.
 #[derive(Clone, Default)]
 pub(crate) struct TypeRecursionContext {
     depth: u32,
-    data_types: imbl::HashSet<(TypeId, Vec<Type>)>,
-    aliases: imbl::HashSet<(TypeAliasId, Vec<Type>)>,
+    tracked: Option<Rc<TrackedItem>>,
+}
+
+/// A data type or alias tracked by a [`TypeRecursionContext`], with the ones tracked before it.
+struct TrackedItem {
+    item: TrackedKind,
+    generics: Vec<Type>,
+    previous: Option<Rc<TrackedItem>>,
+}
+
+#[derive(PartialEq, Eq)]
+enum TrackedKind {
+    DataType(TypeId),
+    Alias(TypeAliasId),
 }
 
 impl TypeRecursionContext {
@@ -33,12 +50,25 @@ impl TypeRecursionContext {
 
     /// Tracks a data type and its generics. Returns whether the data type wasn't already being tracked.
     pub(crate) fn insert_data_type(&mut self, data_type_id: TypeId, generics: Vec<Type>) -> bool {
-        self.data_types.insert((data_type_id, generics)).is_none()
+        self.insert(TrackedKind::DataType(data_type_id), generics)
     }
 
     /// Tracks an alias and its generics. Returns whether the alias wasn't already being tracked.
     pub(crate) fn insert_alias(&mut self, alias_id: TypeAliasId, generics: Vec<Type>) -> bool {
-        self.aliases.insert((alias_id, generics)).is_none()
+        self.insert(TrackedKind::Alias(alias_id), generics)
+    }
+
+    fn insert(&mut self, item: TrackedKind, generics: Vec<Type>) -> bool {
+        let mut current = self.tracked.as_deref();
+        while let Some(tracked) = current {
+            if tracked.item == item && tracked.generics == generics {
+                return false;
+            }
+            current = tracked.previous.as_deref();
+        }
+        let previous = self.tracked.take();
+        self.tracked = Some(Rc::new(TrackedItem { item, generics, previous }));
+        true
     }
 }
 
@@ -229,7 +259,38 @@ impl Type {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Kind, Type, TypeVariable, TypeVariableId};
+    use fm::FileId;
+    use noirc_arena::Arena;
+    use noirc_errors::{Location, Span};
+
+    use crate::{
+        Kind, Type, TypeVariable, TypeVariableId,
+        ast::{Ident, ItemVisibility},
+        graph::CrateId,
+        hir::def_map::LocalModuleId,
+        node_interner::{NodeInterner, TypeAliasId, TypeId},
+    };
+
+    use super::TypeRecursionContext;
+
+    /// The id of a data type in the first module of a crate, whose raw index is the same as that
+    /// of `TypeAliasId(0)`.
+    fn first_data_type_id() -> TypeId {
+        let local_id = LocalModuleId::new(Arena::default().insert(()));
+        assert_eq!(local_id.as_index().to_string(), "0");
+        NodeInterner::default().new_type(
+            Ident::new("Foo".to_string(), Location::dummy()),
+            Span::default(),
+            Vec::new(),
+            Vec::new(),
+            ItemVisibility::Public,
+            false,
+            CrateId::Root(0),
+            local_id,
+            FileId::dummy(),
+            true,
+        )
+    }
 
     fn contains_vector(typ: &Type) -> bool {
         typ.contains_matching(|typ| matches!(typ, Type::Vector(_)))
@@ -272,5 +333,78 @@ mod tests {
         assert!(!contains_vector(&function(vec![vector()], Type::Bool, Type::Unit)));
         assert!(!contains_vector(&function(vec![Type::Bool], vector(), Type::Unit)));
         assert!(contains_vector(&function(vec![Type::Bool], Type::Bool, vector())));
+    }
+
+    #[test]
+    fn tracks_an_alias_once() {
+        let mut context = TypeRecursionContext::default();
+        assert!(context.insert_alias(TypeAliasId(0), vec![Type::FieldElement]));
+        assert!(!context.insert_alias(TypeAliasId(0), vec![Type::FieldElement]));
+    }
+
+    #[test]
+    fn tells_apart_aliases_by_id_and_generics() {
+        let mut context = TypeRecursionContext::default();
+        assert!(context.insert_alias(TypeAliasId(0), vec![Type::FieldElement]));
+        assert!(context.insert_alias(TypeAliasId(1), vec![Type::FieldElement]));
+        assert!(context.insert_alias(TypeAliasId(0), vec![Type::Bool]));
+        assert!(context.insert_alias(TypeAliasId(0), Vec::new()));
+
+        assert!(!context.insert_alias(TypeAliasId(0), vec![Type::FieldElement]));
+        assert!(!context.insert_alias(TypeAliasId(1), vec![Type::FieldElement]));
+        assert!(!context.insert_alias(TypeAliasId(0), vec![Type::Bool]));
+        assert!(!context.insert_alias(TypeAliasId(0), Vec::new()));
+    }
+
+    /// A context tracks the items on the path from the root of a walk: a clone sees what was
+    /// tracked before it was made, but not what its siblings or its original track afterwards.
+    #[test]
+    fn clones_track_independently() {
+        let mut root = TypeRecursionContext::default();
+        assert!(root.insert_alias(TypeAliasId(0), Vec::new()));
+
+        let mut first = root.clone();
+        let mut second = root.clone();
+        assert!(first.insert_alias(TypeAliasId(1), Vec::new()));
+        assert!(second.insert_alias(TypeAliasId(2), Vec::new()));
+
+        // Each sibling still sees the other's item as untracked.
+        assert!(first.clone().insert_alias(TypeAliasId(2), Vec::new()));
+        assert!(second.clone().insert_alias(TypeAliasId(1), Vec::new()));
+
+        // The original sees neither sibling's item.
+        assert!(root.clone().insert_alias(TypeAliasId(1), Vec::new()));
+        assert!(root.clone().insert_alias(TypeAliasId(2), Vec::new()));
+
+        // Each clone sees what was tracked before it was made, and what it tracked itself.
+        assert!(!first.clone().insert_alias(TypeAliasId(0), Vec::new()));
+        assert!(!first.clone().insert_alias(TypeAliasId(1), Vec::new()));
+        assert!(!second.clone().insert_alias(TypeAliasId(0), Vec::new()));
+        assert!(!second.clone().insert_alias(TypeAliasId(2), Vec::new()));
+    }
+
+    /// Data types and aliases are numbered separately, so the same raw index names two different
+    /// items depending on which kind it belongs to.
+    #[test]
+    fn tells_apart_a_data_type_and_an_alias_with_the_same_index() {
+        let data_type_id = first_data_type_id();
+
+        let mut context = TypeRecursionContext::default();
+        assert!(context.insert_data_type(data_type_id, vec![Type::FieldElement]));
+        assert!(context.insert_alias(TypeAliasId(0), vec![Type::FieldElement]));
+
+        assert!(!context.insert_data_type(data_type_id, vec![Type::FieldElement]));
+        assert!(!context.insert_alias(TypeAliasId(0), vec![Type::FieldElement]));
+    }
+
+    /// Generics are compared as types, so a type variable bound to a type is that type.
+    #[test]
+    fn compares_generics_through_bound_type_variables() {
+        let type_variable = TypeVariable::unbound(TypeVariableId(0), Kind::Normal);
+        type_variable.bind(Type::FieldElement);
+
+        let mut context = TypeRecursionContext::default();
+        assert!(context.insert_alias(TypeAliasId(0), vec![Type::FieldElement]));
+        assert!(!context.insert_alias(TypeAliasId(0), vec![Type::TypeVariable(type_variable)]));
     }
 }
