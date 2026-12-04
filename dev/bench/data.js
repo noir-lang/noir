@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796394407404,
+  "lastUpdate": 1796394958711,
   "repoUrl": "https://github.com/noir-lang/noir",
   "entries": {
     "Compilation Memory": [
@@ -5857,110 +5857,6 @@ window.BENCHMARK_DATA = {
             "name": "GitHub",
             "username": "web-flow"
           },
-          "distinct": true,
-          "id": "d4b8ba360038253d9d61cea028471f73dcd7c6c5",
-          "message": "chore: add BoundedVec map/mapi struct-output test programs (#14182)",
-          "timestamp": "2026-11-17T19:48:53Z",
-          "tree_id": "ed6895615bebcbe96eeb1726e980f536ae8a654a",
-          "url": "https://github.com/noir-lang/noir/commit/d4b8ba360038253d9d61cea028471f73dcd7c6c5"
-        },
-        "date": 1794946822797,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "private-kernel-inner",
-            "value": 2.902,
-            "unit": "s"
-          },
-          {
-            "name": "private-kernel-reset-tail",
-            "value": 9.49,
-            "unit": "s"
-          },
-          {
-            "name": "private-kernel-reset",
-            "value": 7.984,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-block-root-no-txs",
-            "value": 3.79,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-block-root-single-tx",
-            "value": 3.58,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-block-root",
-            "value": 3.64,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-checkpoint-merge",
-            "value": 2.59,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-checkpoint-root-single-block",
-            "value": 237,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-checkpoint-root",
-            "value": 261,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-root",
-            "value": 3.242,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-tx-base-private",
-            "value": 16.64,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-tx-base-public",
-            "value": 11.72,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-tx-merge",
-            "value": 3.168,
-            "unit": "s"
-          },
-          {
-            "name": "semaphore-depth-10",
-            "value": 0.863,
-            "unit": "s"
-          },
-          {
-            "name": "sha512-100-bytes",
-            "value": 1.787,
-            "unit": "s"
-          },
-          {
-            "name": "token-contract",
-            "value": 44,
-            "unit": "s"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
-            "email": "49558828+AztecBot@users.noreply.github.com",
-            "name": "Aztec Bot",
-            "username": "AztecBot"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
           "distinct": false,
           "id": "4e448b628ee1fc3ef2acc11edbce9dfce5c989ea",
           "message": "fix(ssa): compare semi-flattened index against semi-flattened length in array_set merge (#14183)",
@@ -11481,6 +11377,125 @@ window.BENCHMARK_DATA = {
           {
             "name": "token-contract",
             "value": 10.8,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "15848336+TomAFrench@users.noreply.github.com",
+            "name": "Tom French",
+            "username": "TomAFrench"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e729b97e7128555b6a9b231c22ed402152c24365",
+          "message": "chore(frontend): skip re-resolving trait method metas when none can be pending (#14270)",
+          "timestamp": "2026-12-04T12:20:26Z",
+          "tree_id": "9eda91cf37cada166c4143220f39cf5eee334e6f",
+          "url": "https://github.com/noir-lang/noir/commit/e729b97e7128555b6a9b231c22ed402152c24365"
+        },
+        "date": 1796394954487,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "brillig-large-array-input",
+            "value": 0.416,
+            "unit": "s"
+          },
+          {
+            "name": "fp12-tower",
+            "value": 2.423,
+            "unit": "s"
+          },
+          {
+            "name": "fp12-tower-hints",
+            "value": 2.29,
+            "unit": "s"
+          },
+          {
+            "name": "private-kernel-inner",
+            "value": 1.948,
+            "unit": "s"
+          },
+          {
+            "name": "private-kernel-reset-tail",
+            "value": 6.65,
+            "unit": "s"
+          },
+          {
+            "name": "private-kernel-reset",
+            "value": 4.534,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-block-root-no-txs",
+            "value": 2.458,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-block-root-single-tx",
+            "value": 2.41,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-block-root",
+            "value": 2.5,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-checkpoint-merge",
+            "value": 2.126,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-checkpoint-root-single-block",
+            "value": 135,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-checkpoint-root",
+            "value": 136,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-root",
+            "value": 2.176,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-tx-base-private",
+            "value": 12.54,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-tx-base-public",
+            "value": 11.94,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-tx-merge",
+            "value": 2.102,
+            "unit": "s"
+          },
+          {
+            "name": "semaphore-depth-10",
+            "value": 0.474,
+            "unit": "s"
+          },
+          {
+            "name": "sha512-100-bytes",
+            "value": 0.959,
+            "unit": "s"
+          },
+          {
+            "name": "token-contract",
+            "value": 10.7,
             "unit": "s"
           }
         ]
