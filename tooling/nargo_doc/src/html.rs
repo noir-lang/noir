@@ -396,7 +396,7 @@ impl HTMLCreator {
                 self.output.push_str("</div>");
                 self.output.push_str("<div class=\"item-description\">");
                 if let Some((comments, links)) = item.comments() {
-                    let comments = self.process_comments_links(links, comments.clone());
+                    let comments = self.process_comments_links(links, comments);
                     let comments = colorize_markdown_code_blocks(comments);
 
                     let summary = markdown_summary(&comments);
@@ -1447,8 +1447,9 @@ impl HTMLCreator {
             return;
         };
 
-        let comments = fix_markdown(comments, current_heading_level);
+        // Resolve intra-doc links before `fix_markdown` rewrites heading prefixes and shifts byte offsets.
         let comments = self.process_comments_links(links, comments);
+        let comments = fix_markdown(&comments, current_heading_level);
         let comments = colorize_markdown_code_blocks(comments);
 
         let html = markdown_utils::to_html(&comments);
@@ -1459,9 +1460,9 @@ impl HTMLCreator {
 
     /// Replace links in the given comments with proper HTML links to pages and anchors
     /// related to target items.
-    fn process_comments_links(&self, links: &Links, comments: String) -> String {
+    fn process_comments_links(&self, links: &Links, comments: &str) -> String {
         if links.is_empty() {
-            return comments;
+            return comments.to_string();
         }
 
         let mut lines = comments.lines().map(|line| line.to_string()).collect::<Vec<_>>();
@@ -2014,7 +2015,7 @@ pub(super) fn escape_html(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::items::ItemKind;
+    use crate::items::{ItemKind, Link, PrimitiveTypeKind};
 
     /// Builds the `self`-taking method `fn method(<receiver>)` as the doc model represents it.
     fn method_with_receiver(receiver: FunctionParam) -> Function {
@@ -2176,5 +2177,80 @@ mod tests {
     fn renders_ungrouped_expression_without_parentheses() {
         let typ = infix(generic("N"), "+", generic("M"));
         assert_renders_as(typ, "N + M", "N+M");
+    }
+
+    #[test]
+    fn renders_links_in_normalized_headings_without_shifting_offsets() {
+        let known_id = ItemId {
+            location: noirc_errors::Location::dummy(),
+            kind: ItemKind::Struct,
+            name: "Known".to_string(),
+        };
+        let mut creator = html_creator(None);
+        creator.id_to_info.insert(
+            known_id.clone(),
+            ItemInfo {
+                path: vec!["Known".to_string()],
+                uri: "struct.Known.html".to_string(),
+                class: "struct",
+                visibility: ItemVisibility::Public,
+            },
+        );
+
+        let comment = "# 使用[`Known`]\n# Heading [`Known`]\n  # Indented [`Known`] and [`Field`]\nParagraph [`Known`].";
+        let make_link = |line_idx: usize, needle: &str, name: &str, target: LinkTarget| {
+            let line = comment.lines().nth(line_idx).unwrap();
+            let start = line.find(needle).unwrap();
+            Link {
+                name: name.to_string(),
+                path: name.trim_matches('`').to_string(),
+                target: Some(target),
+                line: line_idx,
+                start,
+                end: start + needle.len(),
+            }
+        };
+        let links = vec![
+            make_link(0, "[`Known`]", "`Known`", LinkTarget::TopLevelItem(known_id.clone())),
+            make_link(1, "[`Known`]", "`Known`", LinkTarget::TopLevelItem(known_id.clone())),
+            make_link(2, "[`Known`]", "`Known`", LinkTarget::TopLevelItem(known_id.clone())),
+            make_link(
+                2,
+                "[`Field`]",
+                "`Field`",
+                LinkTarget::PrimitiveType(PrimitiveTypeKind::Field),
+            ),
+            make_link(3, "[`Known`]", "`Known`", LinkTarget::TopLevelItem(known_id)),
+        ];
+
+        creator.render_comments(Some(&(comment.to_string(), links)), 1);
+        assert!(
+            creator
+                .output
+                .contains("<h2>使用<a href=\"struct.Known.html\"><code>Known</code></a></h2>"),
+            "missing UTF-8 heading link in:\n{}",
+            creator.output
+        );
+        assert!(
+            creator
+                .output
+                .contains("<h2>Heading <a href=\"struct.Known.html\"><code>Known</code></a></h2>"),
+            "corrupted ASCII heading link in:\n{}",
+            creator.output
+        );
+        assert!(
+            creator.output.contains(
+                "<h2>Indented <a href=\"struct.Known.html\"><code>Known</code></a> and <a href=\"std/primitive.Field.html\"><code>Field</code></a></h2>"
+            ),
+            "corrupted indented/multi-link heading in:\n{}",
+            creator.output
+        );
+        assert!(
+            creator
+                .output
+                .contains("<p>Paragraph <a href=\"struct.Known.html\"><code>Known</code></a>.</p>"),
+            "missing paragraph link in:\n{}",
+            creator.output
+        );
     }
 }
