@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796327376374,
+  "lastUpdate": 1796387169298,
   "repoUrl": "https://github.com/noir-lang/noir",
   "entries": {
     "Compilation Memory": [
@@ -25455,48 +25455,6 @@ window.BENCHMARK_DATA = {
             "name": "GitHub",
             "username": "web-flow"
           },
-          "distinct": true,
-          "id": "e5a1160aa6dea59567a95f382a366e72dd0ffa86",
-          "message": "feat(frontend): emit primitive operators for generic operands resolved to primitives (#14143)\n\nCo-authored-by: Ary Borenszweig <asterite@gmail.com>",
-          "timestamp": "2026-11-09T13:55:07Z",
-          "tree_id": "c105f22d3a1fa0e565a594e42615197709a57230",
-          "url": "https://github.com/noir-lang/noir/commit/e5a1160aa6dea59567a95f382a366e72dd0ffa86"
-        },
-        "date": 1794233909398,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "purely_sequential_opcodes",
-            "value": 181066,
-            "range": "± 548",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_opcodes",
-            "value": 152827,
-            "range": "± 2558",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_batch_inversion_opcodes",
-            "value": 2402834,
-            "range": "± 5044",
-            "unit": "ns/iter"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
-            "email": "49558828+AztecBot@users.noreply.github.com",
-            "name": "Aztec Bot",
-            "username": "AztecBot"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
           "distinct": false,
           "id": "6d1e477cd790135888af9889b977e35a81cc372a",
           "message": "chore(ci): benchmark compiling aztec-node's token_contract (#14171)",
@@ -27539,6 +27497,48 @@ window.BENCHMARK_DATA = {
             "name": "perfectly_parallel_batch_inversion_opcodes",
             "value": 2083645,
             "range": "± 3562",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "15848336+TomAFrench@users.noreply.github.com",
+            "name": "Tom French",
+            "username": "TomAFrench"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "907ca098fc5e583f68418b6239b6853849426312",
+          "message": "chore(frontend): track a type walk's path in TypeRecursionContext as a shared list (#14268)",
+          "timestamp": "2026-12-04T12:16:21Z",
+          "tree_id": "a69891bbf8697a5570787ed68d8e74c14d41ab2e",
+          "url": "https://github.com/noir-lang/noir/commit/907ca098fc5e583f68418b6239b6853849426312"
+        },
+        "date": 1796387164735,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "purely_sequential_opcodes",
+            "value": 157681,
+            "range": "± 785",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_opcodes",
+            "value": 129590,
+            "range": "± 982",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_batch_inversion_opcodes",
+            "value": 2217193,
+            "range": "± 15294",
             "unit": "ns/iter"
           }
         ]
