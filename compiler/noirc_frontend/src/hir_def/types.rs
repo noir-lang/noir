@@ -2152,6 +2152,43 @@ impl Type {
         self.contains_type_variable_helper(false)
     }
 
+    /// `self.substitute(type_bindings).contains_unbound_type_variable()`, without building the
+    /// substituted type.
+    ///
+    /// A bound type variable or named generic is substituted as its binding, so the check
+    /// continues into the binding. One that `type_bindings` replaces is replaced by its
+    /// replacement as it is, so only the replacement is checked. A quantified type counts as
+    /// containing a type variable, whatever it quantifies over.
+    pub(crate) fn substituted_contains_unbound_type_variable(
+        &self,
+        type_bindings: &TypeBindings,
+    ) -> bool {
+        match self {
+            Type::TypeVariable(var) | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
+                match var.binding() {
+                    TypeBinding::Bound(binding) => {
+                        binding.substituted_contains_unbound_type_variable(type_bindings)
+                    }
+                    TypeBinding::Unbound(id, _) => match type_bindings.get(id) {
+                        Some((_, kind, replacement)) => {
+                            assert!(
+                                kind.unifies(&replacement.kind()),
+                                "while substituting (unbound): expected kind of unbound TypeVariable ({:?}) to match the kind of its binding ({:?})",
+                                kind,
+                                replacement.kind()
+                            );
+                            replacement.contains_unbound_type_variable()
+                        }
+                        None => matches!(self, Type::TypeVariable(_)),
+                    },
+                }
+            }
+            Type::Forall(..) => true,
+            Type::Alias(..) | Type::DataType(..) | structural_type!() => self
+                .any_child(|child| child.substituted_contains_unbound_type_variable(type_bindings)),
+        }
+    }
+
     /// The unbound type variables (not named generics) in this type.
     pub(crate) fn unbound_type_variables(&self, variables: &mut Vec<TypeVariable>) {
         let mut add = |typ: &Type| typ.unbound_type_variables(variables);
@@ -2639,6 +2676,74 @@ impl Type {
         }
     }
 
+    /// `self.substitute(type_bindings).follow_bindings()`, in one walk that builds no intermediate
+    /// type.
+    ///
+    /// The walk visits `self` the way [`Self::substitute`] does and builds what
+    /// [`Self::follow_bindings`] would make of each part of the substituted type:
+    /// - a bound type variable stands for its binding, which `substitute` substitutes in turn, so
+    ///   the walk continues into the binding with the same substitution;
+    /// - a type variable that `type_bindings` replaces stands for its replacement as it is, so the
+    ///   replacement is only followed, not substituted;
+    /// - an alias is substituted in its generic arguments only, and following expands it, so it is
+    ///   substituted and then followed (as is a quantified type, which following rejects);
+    /// - every other type is rebuilt from its children.
+    ///
+    /// So a type variable bound to `[?g]`, where `type_bindings` replaces `?g` with `?h`, gives
+    /// `[?h]` followed, even if `type_bindings` also replaces `?h`.
+    ///
+    /// The recursion depth is counted at the same types as in `follow_bindings`, so this panics on
+    /// the same types too.
+    pub fn substitute_and_follow_bindings(&self, type_bindings: &TypeBindings) -> Type {
+        fn helper(this: &Type, type_bindings: &TypeBindings, depth: u32) -> Type {
+            if let Type::TypeVariable(var)
+            | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) = this
+            {
+                match var.binding() {
+                    TypeBinding::Bound(binding) => {
+                        debug_assert!(
+                            !type_bindings.contains_key(&var.id()),
+                            "while substituting: type variable {:?} is bound to {binding:?} but also has a replacement in the substitution; substitute follows the binding and ignores the replacement",
+                            var.id(),
+                        );
+                        return helper(binding, type_bindings, depth);
+                    }
+                    TypeBinding::Unbound(id, _) => {
+                        if let Some((_, kind, replacement)) = type_bindings.get(id) {
+                            assert!(
+                                kind.unifies(&replacement.kind()),
+                                "while substituting (unbound): expected kind of unbound TypeVariable ({:?}) to match the kind of its binding ({:?})",
+                                kind,
+                                replacement.kind()
+                            );
+                            return follow_bindings_from_depth(replacement, depth);
+                        }
+                    }
+                }
+            }
+
+            match this {
+                Type::Alias(..) | Type::Forall(..) => {
+                    follow_bindings_from_depth(&this.substitute(type_bindings), depth)
+                }
+                Type::TypeVariable(..) | Type::NamedGeneric(..) => {
+                    follow_bindings_from_depth(this, depth)
+                }
+                Type::DataType(..) | structural_type!() => {
+                    if depth >= TYPE_RECURSION_LIMIT {
+                        panic!("Type recursion limit reached - types are too large")
+                    }
+                    this.map_children(|child| helper(child, type_bindings, depth + 1))
+                }
+            }
+        }
+
+        if type_bindings.is_empty() {
+            return self.follow_bindings();
+        }
+        helper(self, type_bindings, 0)
+    }
+
     /// Like [`Self::substitute`], but also substitutes inside each replacement, so a type variable
     /// mapped to another one mapped to `Field` gives `Field`.
     ///
@@ -2686,30 +2791,7 @@ impl Type {
     ///
     /// Expected to be called on an instantiated type (with no `Type::Foralls`)
     pub fn follow_bindings(&self) -> Type {
-        fn helper(this: &Type, mut i: u32) -> Type {
-            if i >= TYPE_RECURSION_LIMIT {
-                panic!("Type recursion limit reached - types are too large")
-            }
-            i += 1;
-            let recur = |typ: &Type| helper(typ, i);
-
-            match this {
-                // We don't need to map the alias' generics since `recur` follows
-                // every binding in the type it expands to.
-                Type::Alias(def, args) => recur(&def.borrow().get_type(args)),
-                Type::TypeVariable(var)
-                | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
-                    if let TypeBinding::Bound(typ) = var.binding() {
-                        return recur(typ);
-                    }
-                    this.clone()
-                }
-                // Expect that this function should only be called on instantiated types
-                Type::Forall(..) => unreachable!(),
-                Type::DataType(..) | structural_type!() => this.map_children(recur),
-            }
-        }
-        helper(self, 0)
+        follow_bindings_from_depth(self, 0)
     }
 
     /// Follow bindings if this is a type variable or generic to the first non-type-variable
@@ -3503,6 +3585,30 @@ impl PartialEq for Type {
     }
 }
 
+/// [`Type::follow_bindings`] of `typ`, found `depth` types deep into the type being followed.
+fn follow_bindings_from_depth(typ: &Type, mut depth: u32) -> Type {
+    if depth >= TYPE_RECURSION_LIMIT {
+        panic!("Type recursion limit reached - types are too large")
+    }
+    depth += 1;
+    let recur = |typ: &Type| follow_bindings_from_depth(typ, depth);
+
+    match typ {
+        // We don't need to map the alias' generics since `recur` follows
+        // every binding in the type it expands to.
+        Type::Alias(def, args) => recur(&def.borrow().get_type(args)),
+        Type::TypeVariable(var) | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
+            if let TypeBinding::Bound(binding) = var.binding() {
+                return recur(binding);
+            }
+            typ.clone()
+        }
+        // Expect that this function should only be called on instantiated types
+        Type::Forall(..) => unreachable!(),
+        Type::DataType(..) | structural_type!() => typ.map_children(recur),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3849,5 +3955,113 @@ mod tests {
         assert!(r.unify(&u8).is_ok());
         assert_eq!(q.follow_bindings(), u8);
         assert!(q.unify(&Type::FieldElement).is_err());
+    }
+
+    /// `substitute_and_follow_bindings` is `substitute` followed by `follow_bindings`, done in
+    /// one walk, and `substituted_contains_unbound_type_variable` is `substitute` followed by
+    /// `contains_unbound_type_variable`. The cases are the ones where the order of the two steps
+    /// matters.
+    #[test]
+    fn substitute_and_follow_bindings_matches_substitute_then_follow_bindings() {
+        fn var(id: usize) -> TypeVariable {
+            TypeVariable::unbound(TypeVariableId(id), Kind::Normal)
+        }
+        fn generic(type_var: TypeVariable) -> Type {
+            Type::NamedGeneric(NamedGeneric::new(
+                type_var,
+                false,
+                &Arc::new("T".into()),
+                None,
+                None,
+            ))
+        }
+        fn alias_of(typ: Type) -> Type {
+            let mut modules = noirc_arena::Arena::default();
+            let module_id = ModuleId {
+                krate: crate::graph::CrateId::Root(0),
+                local_id: crate::hir::def_map::LocalModuleId::new(modules.insert(())),
+            };
+            let name = Ident::new("Alias".to_string(), Location::dummy());
+            let alias = TypeAlias::new(
+                TypeAliasId(0),
+                name,
+                Location::dummy(),
+                typ,
+                Vec::new(),
+                ItemVisibility::Public,
+                false,
+                module_id,
+            );
+            Type::Alias(Shared::new(alias), Vec::new())
+        }
+
+        // `g` and `h` are replaced by the substitution, `free` is not.
+        let g = var(0);
+        let h = var(1);
+        let free = Type::TypeVariable(var(2));
+        // `bound_to_g` is bound to a type that mentions `g`.
+        let bound_to_g = var(3);
+        bound_to_g.bind(Type::Array(
+            Box::new(Type::TypeVariable(g.clone())),
+            Box::new(Type::constant_u32(2)),
+        ));
+        // `bound_to_field` is a replacement that is itself a bound type variable.
+        let bound_to_field = var(4);
+        bound_to_field.bind(Type::FieldElement);
+
+        let mut bindings = TypeBindings::default();
+        // A replacement is used as it is: the `h` inside `g`'s replacement stays.
+        let g_replacement =
+            Type::Tuple(vec![Type::TypeVariable(h.clone()), Type::TypeVariable(bound_to_field)]);
+        bindings.insert(g.id(), (g.clone(), Kind::Normal, g_replacement));
+        bindings.insert(h.id(), (h.clone(), Kind::Normal, Type::Bool));
+
+        let cases = [
+            Type::TypeVariable(g.clone()),
+            generic(g.clone()),
+            Type::TypeVariable(h.clone()),
+            generic(h.clone()),
+            generic(var(5)),
+            Type::Tuple(vec![Type::TypeVariable(h.clone()), generic(var(5))]),
+            free.clone(),
+            Type::TypeVariable(bound_to_g.clone()),
+            generic(bound_to_g.clone()),
+            Type::Vector(Box::new(Type::TypeVariable(bound_to_g.clone()))),
+            // An alias's aliased type is not substituted, only followed.
+            alias_of(Type::TypeVariable(g)),
+            alias_of(Type::TypeVariable(bound_to_g.clone())),
+            Type::Function(
+                vec![Type::TypeVariable(h.clone()), free],
+                Box::new(Type::TypeVariable(bound_to_g.clone())),
+                Box::new(Type::Unit),
+                false,
+            ),
+            Type::FieldElement,
+        ];
+
+        let mut with_unbound_type_variables = 0;
+        for typ in &cases {
+            for bindings in [&bindings, &TypeBindings::default()] {
+                let expected = typ.substitute(bindings).follow_bindings();
+                let actual = typ.substitute_and_follow_bindings(bindings);
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "for {typ:?}");
+
+                let expected = typ.substitute(bindings).contains_unbound_type_variable();
+                let actual = typ.substituted_contains_unbound_type_variable(bindings);
+                assert_eq!(actual, expected, "contains_unbound_type_variable for {typ:?}");
+                with_unbound_type_variables += usize::from(expected);
+            }
+        }
+        // Both answers occur, under the substitution and without it.
+        assert!(with_unbound_type_variables > 0);
+        assert!(with_unbound_type_variables < cases.len() * 2);
+
+        // `[g; 2]` under `bound_to_g` resolves to `[(h, Field); 2]`, not `[(bool, Field); 2]`.
+        let expected = Type::Array(
+            Box::new(Type::Tuple(vec![Type::TypeVariable(h), Type::FieldElement])),
+            Box::new(Type::constant_u32(2)),
+        );
+        let actual = Type::TypeVariable(bound_to_g).substitute_and_follow_bindings(&bindings);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     }
 }

@@ -173,9 +173,23 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
         self.frame.substitute(typ)
     }
 
+    /// [`Self::ty`] with every type variable binding in it followed, the same as
+    /// `self.ty(typ).follow_bindings()`. See [`Type::substitute_and_follow_bindings`].
+    fn ty_followed(&self, typ: &Type) -> Type {
+        if let Type::Forall(..) = typ {
+            return self.ty(typ).follow_bindings();
+        }
+        typ.substitute_and_follow_bindings(self.frame.bindings())
+    }
+
     /// The type of the expression `id` as seen from the function being interpreted.
     fn expr_type(&self, id: ExprId) -> Type {
         self.elaborator.interner.try_id_type(id).map_or(Type::Error, |typ| self.ty(typ))
+    }
+
+    /// [`Self::expr_type`] with every type variable binding in it followed.
+    fn expr_type_followed(&self, id: ExprId) -> Type {
+        self.elaborator.interner.try_id_type(id).map_or(Type::Error, |typ| self.ty_followed(typ))
     }
 
     /// `bindings` with each bound type as seen from the function being interpreted.
@@ -291,7 +305,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
 
         if meta.kind != FunctionKind::Normal {
             let return_type = meta.return_type().clone();
-            let return_type = self.ty(&return_type).follow_bindings();
+            let return_type = self.ty_followed(&return_type);
             return self.call_special(function, arguments, return_type, location);
         }
 
@@ -778,7 +792,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
 
         match &definition.kind {
             DefinitionKind::Function(function_id) => {
-                let typ = self.expr_type(id).follow_bindings();
+                let typ = self.expr_type_followed(id);
                 let bindings = self.elaborator.interner.try_get_instantiation_bindings(id);
                 let mut bindings = bindings.map_or(TypeBindings::default(), |b| self.bindings(b));
                 resolve_type_bindings(&mut bindings);
@@ -801,7 +815,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
                         // Enum variant globals with generics are instantiated with a Type::Forall
                         // We need to resolve the type, but it has already been done by the elaborator
                         if let Value::Enum(tag, fields, _) = value {
-                            let typ = self.expr_type(id).follow_bindings();
+                            let typ = self.expr_type_followed(id);
                             Ok(Value::Enum(*tag, fields.clone(), typ))
                         } else {
                             Ok(value.clone())
@@ -907,7 +921,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
     }
 
     fn evaluate_trait_item(&mut self, item: TraitItemId, id: ExprId) -> IResult<Value> {
-        let typ = self.expr_type(id).follow_bindings();
+        let typ = self.expr_type_followed(id);
 
         match self.resolve_trait_item(item, id)? {
             (crate::monomorphization::TraitItem::Method(func_id), bindings) => {
@@ -972,14 +986,14 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             }
         }
 
-        let typ = self.expr_type(id).follow_bindings();
+        let typ = self.expr_type_followed(id);
         Ok(Value::FormatString(Arc::new(new_fragments), typ, length))
     }
 
     /// Since integers are polymorphic, evaluating one requires the result type.
     /// We pass down the result type the elaborator previously inferred.
     fn evaluate_integer_literal(&self, value: BigInt, id: ExprId) -> IResult<Value> {
-        let typ = self.expr_type(id).follow_bindings();
+        let typ = self.expr_type_followed(id);
         let location = self.elaborator.interner.expr_location(&id);
         Integer::try_from_bigint(&value, &typ).map(Value::Integer).ok_or_else(|| {
             let typ = typ.clone();
@@ -1010,7 +1024,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
     }
 
     fn evaluate_array(&mut self, array: HirArrayLiteral, id: ExprId) -> IResult<Value> {
-        let typ = self.expr_type(id).follow_bindings();
+        let typ = self.expr_type_followed(id);
 
         match array {
             HirArrayLiteral::Standard(elements) => {
@@ -1140,7 +1154,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
         let field_ordering = match ordering {
             Value::Struct(fields, typ) => {
                 // Check the struct is named "Ordering"
-                let is_ordering_type = match typ.follow_bindings() {
+                let is_ordering_type = match typ.follow_bindings_shallow().as_ref() {
                     Type::DataType(def, _) => def.borrow().name.as_str() == "Ordering",
                     _ => false,
                 };
@@ -1207,7 +1221,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             })
             .collect::<Result<_, _>>()?;
 
-        let typ = self.expr_type(id).follow_bindings();
+        let typ = self.expr_type_followed(id);
         Ok(Value::Struct(fields, typ))
     }
 
@@ -1222,8 +1236,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             .elaborator
             .interner
             .try_id_type(id)
-            .map_or(Type::Error, |typ| self.ty(typ.unwrap_forall().1))
-            .follow_bindings();
+            .map_or(Type::Error, |typ| self.ty_followed(typ.unwrap_forall().1));
         Ok(Value::Enum(constructor.variant_index, fields, typ))
     }
 
@@ -1357,10 +1370,15 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
     /// closure, or a function the closure was passed to. If the call's type is still unsolved in
     /// this frame, solve it from the value the call produced. Returns the type variables solved.
     fn solve_call_type_from_result(&mut self, id: ExprId, result: &Value) -> Vec<TypeVariableId> {
-        let expected_type = self.expr_type(id);
-        if !expected_type.contains_unbound_type_variable() {
+        let Some(typ) = self.elaborator.interner.try_id_type(id) else {
+            return Vec::new();
+        };
+        // The same check as `self.ty(typ).contains_unbound_type_variable()`: `self.ty` keeps a
+        // quantifier, and a quantified type counts as containing a type variable.
+        if !typ.substituted_contains_unbound_type_variable(self.frame.bindings()) {
             return Vec::new();
         }
+        let expected_type = self.ty(typ);
 
         let mut bindings = TypeBindings::default();
         if result.get_type().try_unify(&expected_type, &mut bindings).is_err() {
@@ -1428,7 +1446,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             Ok(value.move_struct())
         })?;
 
-        let typ = self.expr_type(id).follow_bindings();
+        let typ = self.expr_type_followed(id);
         let module_scope = self.elaborator.module_id();
         let closure = Closure {
             lambda,
