@@ -410,6 +410,32 @@ impl DominatorTree {
         block_a_id
     }
 
+    /// Compute the common dominator of all the given basic blocks, or `None` if there are none.
+    ///
+    /// All basic blocks are assumed to be reachable, and the tree must have been built with
+    /// [`DominanceQueries::Enabled`].
+    ///
+    /// The running result only ever moves up the tree, and a block it already dominates leaves
+    /// it unchanged, which [`Self::dominates`] answers without walking the tree. The cost is
+    /// therefore linear in the number of blocks plus the depth of the tree, where folding
+    /// [`Self::common_dominator`] over the blocks walks up from every block in turn, which is
+    /// quadratic for a function that is a long chain of blocks.
+    pub(crate) fn common_dominator_of_all(
+        &self,
+        blocks: impl IntoIterator<Item = BasicBlockId>,
+    ) -> Option<BasicBlockId> {
+        let mut blocks = blocks.into_iter();
+        let mut common_dominator = blocks.next()?;
+        for block in blocks {
+            while !self.dominates(common_dominator, block) {
+                common_dominator = self
+                    .immediate_dominator(common_dominator)
+                    .expect("The entry block dominates every reachable block");
+            }
+        }
+        Some(common_dominator)
+    }
+
     /// Computes the dominance frontier for all blocks in the dominator tree.
     ///
     /// The Dominance Frontier of a basic block X is the set of all blocks that are immediate
@@ -1431,6 +1457,54 @@ mod differential_tests {
                 }
             }
         }
+    }
+
+    /// The common dominator of a set of blocks is the same whichever way it is computed: folding
+    /// the pairwise `common_dominator` over the blocks is the reference.
+    #[test]
+    fn common_dominator_of_all_matches_pairwise_common_dominator() {
+        for seed in 1..400u64 {
+            for num_blocks in [2usize, 3, 5, 8, 13, 21] {
+                let ssa = random_function(seed, num_blocks);
+                let func = ssa.main();
+                let cfg = ControlFlowGraph::with_function(func);
+                let post_order = PostOrder::with_cfg(&cfg);
+                if post_order.as_slice().is_empty() {
+                    continue;
+                }
+                let tree = DominatorTree::with_cfg_and_post_order(
+                    &cfg,
+                    &post_order,
+                    DominanceQueries::Enabled,
+                );
+                let reachable = post_order.as_slice();
+
+                let mut rng = Rng(seed.wrapping_mul(31).wrapping_add(num_blocks as u64));
+                for _ in 0..20 {
+                    let size = 1 + rng.below(reachable.len());
+                    let blocks: Vec<BasicBlockId> =
+                        (0..size).map(|_| reachable[rng.below(reachable.len())]).collect();
+
+                    let expected = blocks
+                        .iter()
+                        .copied()
+                        .reduce(|a, b| tree.common_dominator(a, b))
+                        .expect("at least one block");
+                    assert_eq!(
+                        tree.common_dominator_of_all(blocks.iter().copied()),
+                        Some(expected),
+                        "seed {seed}, {num_blocks} blocks: common dominator of {blocks:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn common_dominator_of_no_blocks_is_none() {
+        let ssa = random_function(1, 5);
+        let tree = DominatorTree::with_function(ssa.main());
+        assert_eq!(tree.common_dominator_of_all(std::iter::empty()), None);
     }
 
     /// A tree built without dominance queries still answers everything that does not need the
