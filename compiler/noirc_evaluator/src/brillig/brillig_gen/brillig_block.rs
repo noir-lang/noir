@@ -211,10 +211,18 @@ impl<'block, Registers: RegisterAllocator> BrilligBlock<'block, Registers> {
 
     /// Ensure there is capacity for `n` more register allocations by spilling if necessary.
     ///
-    /// This is required because temporary registers can be allocated in in procedures where
-    /// we don't have access to the spill manager the context necessary to properly spill an
+    /// This is required because temporary registers can be allocated in procedures where
+    /// we don't have access to the spill manager or the context necessary to properly spill an
     /// SSA variable, so we have to make room in anticipation of such need.
     pub(crate) fn ensure_register_capacity(&mut self, n: usize) {
+        self.ensure_register_capacity_excluding(n, &[]);
+    }
+
+    /// Like [`Self::ensure_register_capacity`], but refuses to spill any value in `protected`
+    /// (for example, operands or results already materialized into registers for the current
+    /// instruction). Panics if the frame cannot fit both `protected` and `n` temporaries, rather
+    /// than silently evicting a live register held in a local.
+    pub(crate) fn ensure_register_capacity_excluding(&mut self, n: usize, protected: &[ValueId]) {
         if !self.needs_spill_for(n) {
             return;
         }
@@ -222,11 +230,11 @@ impl<'block, Registers: RegisterAllocator> BrilligBlock<'block, Registers> {
         // We spill them by batch, which is more efficient and avoids
         // some address computations in case of consecutive slots.
         let available = self.brillig_context.registers().available_registers();
-        self.spill_lru_values(n.saturating_sub(available));
+        self.spill_lru_values_excluding(n.saturating_sub(available), protected);
 
         // Fall back to single spills, in case of.
         while self.needs_spill_for(n) {
-            self.spill_lru_value();
+            self.spill_lru_value_excluding(protected);
         }
     }
 
@@ -368,24 +376,25 @@ impl<'block, Registers: RegisterAllocator> BrilligBlock<'block, Registers> {
         scratch_addr
     }
 
-    /// Spill the least-recently-used value to the spill region
-    fn spill_lru_value(&mut self) {
+    /// Spill the least-recently-used value to the spill region, skipping any value in `protected`.
+    fn spill_lru_value_excluding(&mut self, protected: &[ValueId]) {
         // Ask the spill_manager for the LRU variable, and then spill it.
         let victim_id = {
             let sm = self.function_context.spill_manager.as_ref().unwrap();
-            sm.lru_victim(&self.variables).expect("No values available to spill")
+            sm.lru_victim_excluding(&self.variables, protected)
+                .expect("No values available to spill")
         };
         self.spill_value(victim_id, false, true);
     }
 
-    /// Spill the `k` least-recently-used values in a single batch.
+    /// Spill the `k` least-recently-used values in a single batch, skipping any value in `protected`.
     ///
-    /// Batched version of [`Self::spill_lru_value`]. Each `record_spill` drops its value from
-    /// the LRU, and the stores are emitted together so they can share address computations.
-    fn spill_lru_values(&mut self, k: usize) {
+    /// Batched version of [`Self::spill_lru_value_excluding`]. Each `record_spill` drops its value
+    /// from the LRU, and the stores are emitted together so they can share address computations.
+    fn spill_lru_values_excluding(&mut self, k: usize, protected: &[ValueId]) {
         let victims = {
             let sm = self.function_context.spill_manager.as_ref().unwrap();
-            sm.lru_victims(k, &self.variables)
+            sm.lru_victims_excluding(k, &self.variables, protected)
         };
         if victims.is_empty() {
             return;
@@ -1131,14 +1140,15 @@ impl<'block, Registers: RegisterAllocator> BrilligBlock<'block, Registers> {
     /// value as a `Field`.
     fn codegen_range_check(
         &mut self,
-        value: ValueId,
+        value_id: ValueId,
         max_bit_size: u32,
         assert_message: Option<&String>,
         dfg: &DataFlowGraph,
     ) {
-        let value = self.convert_ssa_single_addr_value(value, dfg);
+        let value = self.convert_ssa_single_addr_value(value_id, dfg);
         // SSA generates redundant range checks. A range check with a max bit size >= value.bit_size will always pass.
         if value.bit_size > max_bit_size {
+            self.ensure_register_capacity_excluding(3, &[value_id]);
             // Cast original value to field
             let left = self.brillig_context.allocate_single_addr(FieldElement::max_num_bits());
             self.convert_cast(*left, value);
@@ -1170,14 +1180,14 @@ impl<'block, Registers: RegisterAllocator> BrilligBlock<'block, Registers> {
     fn codegen_if_else(
         &mut self,
         instruction_id: InstructionId,
-        then_condition: ValueId,
-        then_value: ValueId,
-        else_value: ValueId,
+        then_condition_id: ValueId,
+        then_value_id: ValueId,
+        else_value_id: ValueId,
         dfg: &DataFlowGraph,
     ) {
-        let then_condition = self.convert_ssa_single_addr_value(then_condition, dfg);
-        let then_value = self.convert_ssa_value(then_value, dfg);
-        let else_value = self.convert_ssa_value(else_value, dfg);
+        let then_condition = self.convert_ssa_single_addr_value(then_condition_id, dfg);
+        let then_value = self.convert_ssa_value(then_value_id, dfg);
+        let else_value = self.convert_ssa_value(else_value_id, dfg);
 
         let [result_id] = dfg.instruction_result(instruction_id);
         let result = self.define_variable(result_id, dfg);
@@ -1204,6 +1214,10 @@ impl<'block, Registers: RegisterAllocator> BrilligBlock<'block, Registers> {
                     then_array.size, else_array.size
                 );
                 // Pointer to the array which result from the if-else
+                self.ensure_register_capacity_excluding(
+                    1,
+                    &[then_condition_id, then_value_id, else_value_id, result_id],
+                );
                 let pointer = self.brillig_context.allocate_register();
                 self.brillig_context.conditional_move_instruction(
                     then_condition.address,
@@ -1221,6 +1235,10 @@ impl<'block, Registers: RegisterAllocator> BrilligBlock<'block, Registers> {
                 BrilligVariable::BrilligVector(else_vector),
             ) => {
                 // Pointer to the vector which result from the if-else
+                self.ensure_register_capacity_excluding(
+                    1,
+                    &[then_condition_id, then_value_id, else_value_id, result_id],
+                );
                 let pointer = self.brillig_context.allocate_register();
                 self.brillig_context.conditional_move_instruction(
                     then_condition.address,

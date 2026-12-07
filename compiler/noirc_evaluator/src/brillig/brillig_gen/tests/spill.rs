@@ -577,3 +577,108 @@ fn spilling_with_minimum_scratch_space_compiles() {
     let brillig = ssa_to_brillig_artifacts_with_options(SPILLING_SRC, &options);
     assert!(!brillig.ssa_function_to_brillig[&Id::test_new(0)].byte_code.is_empty());
 }
+
+/// Regression for issue #14162: building a 2048-element constant array inside a non-unrolled loop
+/// saturates the default 2048-slot stack frame (since the constants remain live across the loop
+/// back-edge). The following `array_get` and arithmetic instructions must spill to make room for
+/// their transient registers rather than panicking with "Stack frame too deep".
+#[test]
+fn brillig_spill_large_constant_array_in_loop() {
+    let elems_str = (0..2048).map(|i| format!("Field {i}")).collect::<Vec<_>>().join(", ");
+    let src = format!(
+        "
+        brillig(inline) fn main f0 {{
+          b0(v0: [u32; 12]):
+            jmp b1(u32 0, Field 0)
+          b1(v1: u32, v2: Field):
+            v3 = lt v1, u32 12
+            jmpif v3 then: b2(), else: b3()
+          b2():
+            v4 = make_array [{elems_str}] : [Field; 2048]
+            v5 = array_get v0, index v1 -> u32
+            v6 = array_get v4, index v5 -> Field
+            v7 = add v2, v6
+            v8 = unchecked_add v1, u32 1
+            jmp b1(v8, v7)
+          b3():
+            return v2
+        }}
+        "
+    );
+
+    let options = BrilligOptions::default();
+    let indices: Vec<u32> = vec![0, 1, 7, 42, 100, 255, 512, 1000, 1024, 1500, 2000, 2047];
+    let expected: u32 = indices.iter().sum();
+    let inputs = indices.into_iter().map(FieldElement::from).collect();
+
+    let result = execute_brillig_from_ssa_with_options(&src, inputs, &options);
+    assert_eq!(result, vec![FieldElement::from(expected)]);
+}
+
+/// Regression: when spilling has saturated the stack frame, instructions that allocate transient
+/// registers (`inc_rc`, `array_get`, `array_set`, checked arithmetic, `constrain`, `range_check`)
+/// must reserve register capacity without evicting live operands/results and produce exact results.
+#[test]
+fn brillig_spill_transient_registers_after_saturated_frame() {
+    let src = "
+    brillig(inline) fn main f0 {
+      b0(v0: [u32; 4], v1: u32):
+        jmp b1(u32 0, u32 0)
+      b1(v2: u32, v3: u32):
+        v4 = lt v2, u32 4
+        jmpif v4 then: b2(), else: b3()
+      b2():
+        v5 = make_array [u32 10, u32 20, u32 30, u32 40, u32 50, u32 60, u32 70, u32 80] : [u32; 8]
+        inc_rc v5
+        v6 = array_get v0, index v2 -> u32
+        v7 = array_get v5, index v6 -> u32
+        v8 = add v7, v1
+        v9 = mul v8, u32 2
+        range_check v9 to 16 bits
+        v10 = array_set v5, index v6, value v9
+        v11 = array_get v10, index v6 -> u32
+        constrain v11 == v9
+        v12 = add v3, v11
+        v13 = unchecked_add v2, u32 1
+        jmp b1(v13, v12)
+      b3():
+        return v3
+    }
+    ";
+
+    // 10-slot frame (8 usable registers) with 8 distinct constants live across the loop back-edge
+    // saturates the frame right after `make_array`, forcing `inc_rc`, `array_get`, checked
+    // `add`/`mul`, `range_check`, `array_set`, and `constrain` to spill for temporaries.
+    let layout = LayoutConfig::new(10, 16, MAX_SCRATCH_SPACE);
+    let options = BrilligOptions { layout, ..Default::default() };
+    // indices [0, 2, 5, 7] -> v7 in [10, 30, 60, 80]; + v1(1) -> [11, 31, 61, 81]; * 2 -> [22, 62, 122, 162]; sum = 368
+    let inputs = vec![
+        FieldElement::from(0u32),
+        FieldElement::from(2u32),
+        FieldElement::from(5u32),
+        FieldElement::from(7u32),
+        FieldElement::from(1u32),
+    ];
+    let result = execute_brillig_from_ssa_with_options(src, inputs, &options);
+    assert_eq!(result, vec![FieldElement::from(368u32)]);
+}
+
+/// Regression: when a frame is too small to hold an instruction's materialized operands/result
+/// alongside its transient registers (e.g. signed `i32` division needs 8 temporaries plus 3
+/// operands/result on an 8-usable-register frame), `ensure_register_capacity_excluding` must
+/// panic rather than evicting a live operand or destination register and silently miscompiling.
+#[test]
+#[should_panic(expected = "No values available to spill")]
+fn brillig_spill_protected_operands_panic_instead_of_evicting() {
+    let src = "
+    brillig(inline) fn main f0 {
+      b0(v0: i32, v1: i32):
+        v2 = div v0, v1
+        return v2
+    }
+    ";
+
+    let layout = LayoutConfig::new(10, 16, MAX_SCRATCH_SPACE);
+    let options = BrilligOptions { layout, ..Default::default() };
+    let _ = ssa_to_brillig_artifacts_with_options(src, &options);
+}

@@ -477,11 +477,16 @@ fn instruction_transient_register_demand(instruction: &Instruction, dfg: &DataFl
         Instruction::Binary(binary) => binary_op_transient_register_demand(binary, dfg),
         // Call setup allocates a `stack_size_register` held across the call sequence.
         Instruction::Call { .. } => 1,
-        // Memory accesses compute the target address into a temporary register before the
-        // load/store. This is an upper bound on the address arithmetic.
-        Instruction::Store { .. } | Instruction::ArrayGet { .. } | Instruction::ArraySet { .. } => {
-            1
-        }
+        // Memory accesses compute the target address into temporary registers before the
+        // load/store. `ArraySet` needs up to 2 (items pointer when `!has_offset` + store address).
+        Instruction::Store { .. } | Instruction::ArrayGet { .. } => 1,
+        Instruction::ArraySet { .. } => 2,
+        // Range check casts to Field, materializes the max bound, and computes the comparison bool.
+        Instruction::RangeCheck { .. } => 3,
+        // RC updates read the ref-count and, with debug assertions enabled, allocate 2 check temps.
+        Instruction::IncrementRc { .. } | Instruction::DecrementRc { .. } => 3,
+        // Constrain allocates a comparison condition bool; array/vector IfElse allocates a pointer.
+        Instruction::Constrain(..) | Instruction::IfElse { .. } => 1,
         _ => 0,
     }
 }
@@ -493,7 +498,7 @@ const SIGNED_DIVISION_TRANSIENT_REGISTERS: usize = 8;
 /// Peak number of transient registers held simultaneously while lowering a [`Binary`]
 /// instruction. The hard-coded values used here are validated in the test
 /// `binary_transient_register_demand_matches_codegen`
-fn binary_op_transient_register_demand(binary: &Binary, dfg: &DataFlowGraph) -> usize {
+pub(super) fn binary_op_transient_register_demand(binary: &Binary, dfg: &DataFlowGraph) -> usize {
     let (is_field, is_signed) = match dfg.type_of_value(binary.lhs).as_ref() {
         Type::Numeric(NumericType::Signed { .. }) => (false, true),
         Type::Numeric(NumericType::Unsigned { .. }) => (false, false),

@@ -349,8 +349,18 @@ impl SpillManager {
     /// Return the least recently used value tracked in the LRU, or `None` if it is empty.
     ///
     /// A single-victim [`Self::lru_victims`], so the same spilled-value backstop applies.
+    #[cfg(test)]
     pub(crate) fn lru_victim(&self, registers: &impl RegisterState) -> Option<ValueId> {
-        self.lru_victims(1, registers).first().copied()
+        self.lru_victim_excluding(registers, &[])
+    }
+
+    /// Return the least recently used value tracked in the LRU that is not in `excluded`.
+    pub(crate) fn lru_victim_excluding(
+        &self,
+        registers: &impl RegisterState,
+        excluded: &[ValueId],
+    ) -> Option<ValueId> {
+        self.lru_victims_excluding(1, registers, excluded).first().copied()
     }
 
     /// Return the `k` least-recently-used values, oldest first.
@@ -358,8 +368,20 @@ impl SpillManager {
     /// The LRU only holds register-resident values (see the [`Lru`] invariant), so these are all
     /// valid eviction candidates. The `assert!` is a backstop: it re-checks that we never hand
     /// back a spilled value, catching any future spill path that fails to drop it from the LRU.
+    #[cfg(test)]
     pub(crate) fn lru_victims(&self, k: usize, registers: &impl RegisterState) -> Vec<ValueId> {
-        let victims: Vec<ValueId> = self.lru.iter().take(k).collect();
+        self.lru_victims_excluding(k, registers, &[])
+    }
+
+    /// Return up to `k` least-recently-used values, oldest first, skipping any value in `excluded`.
+    pub(crate) fn lru_victims_excluding(
+        &self,
+        k: usize,
+        registers: &impl RegisterState,
+        excluded: &[ValueId],
+    ) -> Vec<ValueId> {
+        let victims: Vec<ValueId> =
+            self.lru.iter().filter(|id| !excluded.contains(id)).take(k).collect();
         for victim in &victims {
             assert!(
                 !self.is_spilled(victim, registers),
