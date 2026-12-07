@@ -86,7 +86,7 @@ mod cast;
 pub(crate) use cast::evaluate_cast_one_step;
 mod foreign;
 mod frame;
-pub(crate) use frame::Frame;
+pub(crate) use frame::{Frame, FrameStack};
 mod infix;
 mod tracker;
 pub use tracker::EvaluationTracker;
@@ -124,7 +124,7 @@ pub struct Interpreter<'local, 'interner> {
 
     /// The types the function being interpreted sees. Every type this interpreter reads from the
     /// HIR of that function goes through [`Self::ty`], which applies them.
-    frame: Frame,
+    frame: FrameStack,
 
     /// The type variables each call expression solved in [`Self::frame`] the last time it was
     /// evaluated: from its result, or handed back by its callee. A call in a loop can solve them
@@ -152,7 +152,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
         Self {
             elaborator,
             current_function,
-            frame: Frame::default(),
+            frame: FrameStack::default(),
             call_bindings: HashMap::default(),
             in_loop: false,
             evaluation_depth: 0,
@@ -232,7 +232,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
     }
 
     /// [`Self::call_function`], also returning the type variables the callee solved and handed
-    /// back to this frame (see [`Frame::take_solves`]).
+    /// back to this frame (see [`FrameStack::exit`]).
     fn call_function_taking_solves(
         &mut self,
         function: FuncId,
@@ -264,9 +264,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
 
         let mut own_bindings = instantiation_bindings;
         own_bindings.extend(impl_bindings);
-        // The caller's frame is restored when the call returns, so the callee extends a copy.
-        let callee_frame = self.frame.clone().for_call(&own_bindings);
-        let caller_frame = std::mem::replace(&mut self.frame, callee_frame);
+        self.frame.enter_call(&own_bindings);
 
         if let Some(tracker) = self.elaborator.evaluation_tracker.as_mut() {
             tracker.track_function_call(function, location);
@@ -278,9 +276,8 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             .call_function_inner(function, arguments, location)
             .map(|result| self.apply_runtime_solves(result));
 
-        let callee_frame = std::mem::replace(&mut self.frame, caller_frame);
         let visible: Vec<&Type> = own_bindings.values().map(|(_, _, typ)| typ).collect();
-        let solves = self.frame.take_solves(&callee_frame, &visible);
+        let solves = self.frame.exit(&visible);
 
         self.elaborator.pop_interpreter_call_stack();
         result.map(|result| (result, solves))
@@ -293,7 +290,12 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
         arguments: Vec<(Value, Location)>,
         location: Location,
     ) -> IResult<Value> {
-        let modifiers = self.elaborator.interner.function_modifiers(&function).clone();
+        let use_callers_scope = self
+            .elaborator
+            .interner
+            .function_modifiers(&function)
+            .attributes
+            .has_use_callers_scope();
         let meta = self.elaborator.function_meta(function);
         if meta.parameters.len() != arguments.len() {
             return Err(InterpreterError::ArgumentCountMismatch {
@@ -312,7 +314,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
         // Don't change the current function scope if we're in a #[use_callers_scope] function.
         // This will affect where `Expression::resolve`, `Quoted::as_type`, and similar functions resolve.
         let old_function = self.current_function;
-        if !modifiers.attributes.has_use_callers_scope() {
+        if !use_callers_scope {
             self.current_function = Some(function);
         }
 
@@ -452,7 +454,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
 
     /// Call a closure value with the given arguments and environment, returning the result and
     /// the type variables the closure solved and handed back to this frame (see
-    /// [`Frame::take_solves`]).
+    /// [`FrameStack::exit`]).
     fn call_closure(
         &mut self,
         closure: Closure,
@@ -466,8 +468,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             let old_function =
                 std::mem::replace(&mut this.current_function, closure.function_scope);
 
-            let callee_frame = this.frame.clone().for_closure(closure.frame);
-            let caller_frame = std::mem::replace(&mut this.frame, callee_frame);
+            this.frame.enter_closure(&closure.frame);
 
             // The body can solve types after a value holding them was built (`[make!()]` types
             // the array before the macro call runs), so resolve the result under the closure's
@@ -476,8 +477,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
                 .call_closure_inner(closure.lambda, closure.env, arguments, call_location)
                 .map(|result| this.apply_runtime_solves(result));
 
-            let callee_frame = std::mem::replace(&mut this.frame, caller_frame);
-            let solves = this.frame.take_solves(&callee_frame, &[&closure.typ]);
+            let solves = this.frame.exit(&[&closure.typ]);
             this.elaborator.pop_interpreter_call_stack();
 
             this.current_function = old_function;
@@ -1454,7 +1454,7 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             typ,
             function_scope: self.current_function,
             module_scope,
-            frame: self.frame.clone(),
+            frame: Arc::new(self.frame.snapshot()),
         };
         Ok(Value::Closure(Box::new(closure)))
     }
