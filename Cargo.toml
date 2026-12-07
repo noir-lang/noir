@@ -262,6 +262,17 @@ opt-level = 1
 # Cargo leaves the flag off on targets that do not support it (e.g. wasm32).
 split-debuginfo = "unpacked"
 
+# Profile for the binaries shipped in releases and nightlies (built by `just package`).
+# Whole-program LTO with a single codegen unit makes `nargo compile` about 5-10% faster and the
+# `nargo` binary about 24% smaller than `release`, at the cost of a several times slower build of
+# each binary. CI builds `release` many times per PR, so those settings live here and not in
+# `release`. `panic = "abort"` is deliberately not set: the compiler catches panics in places and
+# relies on rayon propagating panics across threads.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # release mode with extra checks, e.g. overflow checks
 [profile.release-pedantic]
 inherits = "release"
