@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796405551776,
+  "lastUpdate": 1796650547155,
   "repoUrl": "https://github.com/noir-lang/noir",
   "entries": {
     "Compilation Memory": [
@@ -25821,48 +25821,6 @@ window.BENCHMARK_DATA = {
             "username": "web-flow"
           },
           "distinct": false,
-          "id": "a9cf330080b660446c58bf4862d4bc95db5571ad",
-          "message": "chore(ci): time PRs against the base branch in the same job, and master on the benchmark machine (#14192)",
-          "timestamp": "2026-11-19T15:10:41Z",
-          "tree_id": "b71fec5939eafd5ce20cd01aec99185a6b51f46a",
-          "url": "https://github.com/noir-lang/noir/commit/a9cf330080b660446c58bf4862d4bc95db5571ad"
-        },
-        "date": 1795103214244,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "purely_sequential_opcodes",
-            "value": 163579,
-            "range": "± 700",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_opcodes",
-            "value": 136428,
-            "range": "± 379",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_batch_inversion_opcodes",
-            "value": 2190257,
-            "range": "± 4900",
-            "unit": "ns/iter"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
-            "email": "49558828+AztecBot@users.noreply.github.com",
-            "name": "Aztec Bot",
-            "username": "AztecBot"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
           "id": "5f006383c217a6311192c7763d8a43a8b31429b9",
           "message": "fix(ssa): keep the panic hook when several threads validate SSA at once (#14201)",
           "timestamp": "2026-11-19T19:31:06Z",
@@ -27904,6 +27862,48 @@ window.BENCHMARK_DATA = {
             "name": "perfectly_parallel_batch_inversion_opcodes",
             "value": 2231137,
             "range": "± 8987",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bb64d0a177238b6fba0ad40a2ea94adc126164f7",
+          "message": "chore(deps): bump aws-actions/configure-aws-credentials from 6.3.1 to 6.3.2 in /.github/actions/wake-bencher in the actions-minor-and-patch group across 1 directory (#14274)\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-07T13:29:26Z",
+          "tree_id": "b5868a26d227049ab933df77840a8ca026f483a3",
+          "url": "https://github.com/noir-lang/noir/commit/bb64d0a177238b6fba0ad40a2ea94adc126164f7"
+        },
+        "date": 1796650542986,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "purely_sequential_opcodes",
+            "value": 141409,
+            "range": "± 364",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_opcodes",
+            "value": 114867,
+            "range": "± 171",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_batch_inversion_opcodes",
+            "value": 1983378,
+            "range": "± 1219",
             "unit": "ns/iter"
           }
         ]
