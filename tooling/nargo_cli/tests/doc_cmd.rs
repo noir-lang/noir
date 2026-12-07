@@ -109,3 +109,42 @@ impl Foo for Bar {
     let page = std::fs::read_to_string(page).unwrap();
     assert!(page.contains("Deprecated: use something else"), "No deprecation in {page}");
 }
+
+#[test]
+fn heading_normalization_preserves_intra_doc_links_and_utf8() {
+    let dir = library_crate(
+        "heading_repro",
+        "
+pub struct Known {}
+
+/// # 使用[`Known`]
+///
+/// # Heading [`Known`]
+///
+/// Normal paragraph with [`Known`].
+pub fn example() {}
+",
+    );
+    nargo_doc(&dir, &["--deny-warnings"]).assert().success();
+
+    let page = dir.path().join("target/docs/heading_repro/fn.example.html");
+    let page = std::fs::read_to_string(page).unwrap();
+    assert!(
+        page.contains(
+            "<h2>使用<a href=\"../heading_repro/struct.Known.html\"><code>Known</code></a></h2>"
+        ),
+        "Missing UTF-8 heading link in:\n{page}"
+    );
+    assert!(
+        page.contains(
+            "<h2>Heading <a href=\"../heading_repro/struct.Known.html\"><code>Known</code></a></h2>"
+        ),
+        "Corrupted ASCII heading link in:\n{page}"
+    );
+    assert!(
+        page.contains(
+            "<p>Normal paragraph with <a href=\"../heading_repro/struct.Known.html\"><code>Known</code></a>.</p>"
+        ),
+        "Missing paragraph link in:\n{page}"
+    );
+}
