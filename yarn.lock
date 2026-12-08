@@ -963,14 +963,14 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@eslint/config-array@npm:^0.23.6":
-  version: 0.23.6
-  resolution: "@eslint/config-array@npm:0.23.6"
+"@eslint/config-array@npm:^0.23.7":
+  version: 0.23.7
+  resolution: "@eslint/config-array@npm:0.23.7"
   dependencies:
     "@eslint/object-schema": "npm:^3.0.5"
     debug: "npm:^4.3.1"
     minimatch: "npm:^11.0.5"
-  checksum: 10/090cbcfcd0de25c6ae8c1542a0a5a042806c52166e8e687b54dd317967c9fd9dabcaaa090ab62f68db8449e7916681a1d9d3a82ffd4e4b5b229ce0335edbcaf6
+  checksum: 10/6284bfc76df11dcc492a231f591c2d9d95d9e9790475846c0f20bba4954b4c7717752ebe47aa8208d73b9b792a05bcb5dc3e228e66f2c8066e5e659f777504f5
   languageName: node
   linkType: hard
 
@@ -1798,7 +1798,7 @@ __metadata:
     "@web/test-runner": "npm:^1.0.1"
     "@web/test-runner-playwright": "npm:^1.0.0"
     chai: "npm:^6.3.0"
-    eslint: "npm:^10.15.0"
+    eslint: "npm:^10.16.0"
     eslint-plugin-prettier: "npm:^5.5.7"
     mocha: "npm:^12.0.3"
     prettier: "npm:3.10.1"
@@ -1818,7 +1818,7 @@ __metadata:
     "@types/node": "npm:^22.20.5"
     "@types/prettier": "npm:^3.0.0"
     chai: "npm:^6.3.0"
-    eslint: "npm:^10.15.0"
+    eslint: "npm:^10.16.0"
     eslint-plugin-prettier: "npm:^5.5.7"
     glob: "npm:^14.0.6"
     mocha: "npm:^12.0.3"
@@ -1844,7 +1844,7 @@ __metadata:
     "@types/pako": "npm:^3"
     "@types/prettier": "npm:^3.0.0"
     chai: "npm:^6.3.0"
-    eslint: "npm:^10.15.0"
+    eslint: "npm:^10.16.0"
     eslint-plugin-prettier: "npm:^5.5.7"
     mocha: "npm:^12.0.3"
     pako: "npm:^3.0.3"
@@ -1881,7 +1881,7 @@ __metadata:
     chai: "npm:^6.3.0"
     copy-webpack-plugin: "npm:^14.0.0"
     esbuild-register: "npm:^3.6.0"
-    eslint: "npm:^10.15.0"
+    eslint: "npm:^10.16.0"
     eslint-plugin-prettier: "npm:^5.5.7"
     html-webpack-plugin: "npm:^5.6.8"
     memfs: "npm:^4.80.1"
@@ -1913,7 +1913,7 @@ __metadata:
     "@web/dev-server-esbuild": "npm:^2.0.1"
     "@web/test-runner": "npm:^1.0.1"
     "@web/test-runner-playwright": "npm:^1.0.0"
-    eslint: "npm:^10.15.0"
+    eslint: "npm:^10.16.0"
     mocha: "npm:^12.0.3"
     tsx: "npm:^4.23.15"
   languageName: unknown
@@ -1928,7 +1928,7 @@ __metadata:
     "@typescript-eslint/parser": "npm:^8.74.0"
     chai: "npm:^6.3.0"
     cspell: "npm:^10.5.1"
-    eslint: "npm:^10.15.0"
+    eslint: "npm:^10.16.0"
     eslint-plugin-prettier: "npm:^5.5.7"
     globals: "npm:^17.14.0"
     mocha: "npm:^12.0.3"
@@ -1943,7 +1943,7 @@ __metadata:
   resolution: "@noir-lang/types@workspace:tooling/noir_js_types"
   dependencies:
     "@types/prettier": "npm:^3.0.0"
-    eslint: "npm:^10.15.0"
+    eslint: "npm:^10.16.0"
     eslint-plugin-prettier: "npm:^5.5.7"
     prettier: "npm:3.10.1"
     typescript: "npm:^6.0.3"
@@ -6442,13 +6442,13 @@ __metadata:
   languageName: node
   linkType: hard
 
-"eslint@npm:^10.15.0":
-  version: 10.15.0
-  resolution: "eslint@npm:10.15.0"
+"eslint@npm:^10.16.0":
+  version: 10.16.0
+  resolution: "eslint@npm:10.16.0"
   dependencies:
     "@eslint-community/eslint-utils": "npm:^4.8.0"
     "@eslint-community/regexpp": "npm:^4.12.2"
-    "@eslint/config-array": "npm:^0.23.6"
+    "@eslint/config-array": "npm:^0.23.7"
     "@eslint/config-helpers": "npm:^0.7.0"
     "@eslint/core": "npm:^1.2.1"
     "@eslint/plugin-kit": "npm:^0.7.3"
@@ -6483,7 +6483,7 @@ __metadata:
       optional: true
   bin:
     eslint: bin/eslint.js
-  checksum: 10/210e852590cd25dd45192bd69861801f2ad692ff1ab60fcee88c9a5a7482b1626b052b0e12801301be55a811fb1aa5361b4632957848fb3bce5453833053df9e
+  checksum: 10/b7ff67a08189f30b650aca1aa8b39c8a466b502c293fe0e701706963868ab2f393126ab4b948baab7a44c92490a723b3d6227e3f2adb5ba142ce865eb6ee8348
   languageName: node
   linkType: hard
 
@@ -7594,7 +7594,7 @@ __metadata:
     "@web/test-runner": "npm:^1.0.1"
     "@web/test-runner-playwright": "npm:^1.0.0"
     buffer-esm: "npm:^1.2.0"
-    eslint: "npm:^10.15.0"
+    eslint: "npm:^10.16.0"
     eslint-plugin-prettier: "npm:^5.5.7"
     ethers: "npm:^6.17.0"
     hardhat: "npm:^3.22.0"
