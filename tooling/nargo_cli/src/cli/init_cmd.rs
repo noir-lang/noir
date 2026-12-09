@@ -2,17 +2,23 @@ use crate::errors::CliError;
 
 use super::NargoConfig;
 use clap::Args;
+use fm::NormalizePath;
 use nargo::constants::{PKG_FILE, SRC_DIR};
 use nargo::package::{CrateName, PackageType};
+use noir_artifact_cli::errors::CliError as ArtifactError;
 use noir_artifact_cli::fs::artifact::write_to_file;
 use std::path::PathBuf;
 
 #[allow(rustdoc::broken_intra_doc_links)]
-/// Create a Noir project in the current directory.
+/// Create a Noir project in the given directory.
 #[derive(Debug, Clone, Args)]
 pub(crate) struct InitCommand {
-    /// Name of the package [default: current directory name]
-    #[clap(long)]
+    /// Directory to initialize [default: current directory]
+    #[arg(value_name = "PATH", default_value = ".", hide_default_value = true)]
+    path: PathBuf,
+
+    /// Name of the package [default: package directory name]
+    #[arg(long)]
     name: Option<CrateName>,
 
     /// Use a library template
@@ -33,10 +39,16 @@ const CONTRACT_EXAMPLE: &str = include_str!("./noir_template_files/contract.nr")
 const LIB_EXAMPLE: &str = include_str!("./noir_template_files/library.nr");
 
 pub(crate) fn run(args: InitCommand, config: NargoConfig) -> Result<(), CliError> {
+    let package_dir = config.program_dir.join(args.path).normalize();
     let package_name = match args.name {
         Some(name) => name,
         None => {
-            let name = config.program_dir.file_name().unwrap().to_str().unwrap();
+            let name = package_dir.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
+                CliError::InvalidPackageName(format!(
+                    "cannot infer a package name from '{}'",
+                    package_dir.display()
+                ))
+            })?;
             name.parse().map_err(CliError::InvalidPackageName)?
         }
     };
@@ -48,7 +60,7 @@ pub(crate) fn run(args: InitCommand, config: NargoConfig) -> Result<(), CliError
     } else {
         PackageType::Binary
     };
-    initialize_project(config.program_dir, package_name, package_type)
+    initialize_project(package_dir, package_name, package_type)
 }
 
 /// Initializes a new Noir project in `package_dir`.
@@ -74,7 +86,7 @@ authors = [""]
 [dependencies]"#
     );
 
-    write_to_file(toml_contents.as_bytes(), &toml_path).unwrap();
+    write_to_file(toml_contents.as_bytes(), &toml_path).map_err(ArtifactError::from)?;
 
     let (example, entry_name) = match package_type {
         PackageType::Binary => (BIN_EXAMPLE, "main.nr"),
@@ -86,7 +98,7 @@ authors = [""]
     // It's fine to run `nargo init` if a source directory exists:
     // it might be that the source is already there and the user just wants to create the Nargo.toml file.
     if !entry_path.exists() {
-        write_to_file(example.as_bytes(), &entry_path).unwrap();
+        write_to_file(example.as_bytes(), &entry_path).map_err(ArtifactError::from)?;
     }
 
     println!("Project successfully created! It is located at {}", package_dir.display());
