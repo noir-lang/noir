@@ -1,8 +1,8 @@
-define: &AZ_COMMIT 3614971ee06151494e4265bfb1b4b634fbb2f524
+define: &AZ_COMMIT 10ed5e21d8871df437975aa34424c6ca71a7ec2c
 # The head of aztec-node `main`, bumped weekly with `AZ_COMMIT`. It is not the `labs/` submodule
 # commit that aztec-packages pins, which the aztec-node contract compile job in
 # `test-js-packages.yml` builds, so the two jobs can compile different aztec-node code.
-define_aztec_node: &AZ_NODE_COMMIT 9898599e079e54b5db945b734fa8a3065c52496a
+define_aztec_node: &AZ_NODE_COMMIT 3fe86f8953139ecbbabfeb838d887157d06269b4
 projects:
   private-kernel-inner:
     repo: AztecProtocol/aztec-packages
