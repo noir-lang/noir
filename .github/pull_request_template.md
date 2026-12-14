@@ -17,5 +17,3 @@ Check one:
 
 - [ ] I have tested the changes locally.
 - [ ] I have formatted the changes with [Prettier](https://prettier.io/) and/or `cargo fmt` on default settings.
-
-<!-- External contributors: please do not force push to this branch once the Noir team has started reviewing this PR. Doing so means the review has to start again from scratch. -->
