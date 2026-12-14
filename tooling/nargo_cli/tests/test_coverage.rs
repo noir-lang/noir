@@ -111,6 +111,7 @@ fn coverage_run_resolves_oracles_like_an_executed_run() {
         .failure()
         .stdout(predicate::str::is_match(r"Testing uses_mocked_oracle \.\.\. \S*ok").unwrap())
         .stdout(predicate::str::contains("skipped").not())
+        .stdout(predicate::str::is_match(r"Testing uses_unresolved_oracle \.\.\. \S*FAIL").unwrap())
         .stdout(predicate::str::contains("Failures:\n     uses_unresolved_oracle\n"))
         .stdout(predicate::str::contains("2 tests passed"))
         .stdout(predicate::str::contains("1 test failed"))
@@ -150,4 +151,33 @@ fn skipped_tests_are_not_counted_as_passed() {
         .success()
         .stdout(predicate::str::contains("2 tests skipped"))
         .stdout(predicate::str::contains("passed").not());
+}
+
+/// The environment variables which control how executed tests treat foreign calls apply to
+/// interpreted tests too: a failure right after an oracle nothing answers is a skip, and every
+/// answered foreign call is logged.
+#[test]
+fn coverage_run_honours_test_foreign_call_env_vars_like_an_executed_run() {
+    let test_dir = TempDir::new().unwrap();
+    let project_dir = new_project(&test_dir, ORACLE_SOURCE);
+
+    let mut logs = Vec::new();
+    for mode in [None, Some("--coverage"), Some("--force-comptime")] {
+        let log = test_dir.child(format!("foreign_calls_{}.log", mode.unwrap_or("execute")));
+        let mut cmd = Command::cargo_bin("nargo").unwrap();
+        cmd.current_dir(&project_dir)
+            .args(["test", "--test-threads=1", "--exact", "uses_unresolved_oracle"])
+            .args(mode)
+            .env("NARGO_IGNORE_TEST_FAILURES_FROM_FOREIGN_CALLS", "true")
+            .env("NARGO_TEST_FOREIGN_CALL_LOG", log.path());
+        cmd.assert()
+            .success()
+            .stdout(predicate::str::contains("1 test skipped"))
+            .stdout(predicate::str::contains("failed").not());
+        logs.push(std::fs::read_to_string(log.path()).expect("foreign call log should exist"));
+    }
+
+    assert!(logs[0].contains(r#""function":"get_value""#), "unexpected log:\n{}", logs[0]);
+    assert_eq!(logs[1], logs[0], "--coverage log differs from the executed run's");
+    assert_eq!(logs[2], logs[0], "--force-comptime log differs from the executed run's");
 }

@@ -775,3 +775,25 @@ fn oracle_returning_max_u128_succeeds() {
     );
     assert_eq!(result.unwrap(), Value::u128(u128::MAX));
 }
+
+#[test]
+fn oracle_returning_partial_vector_element_fails_the_call() {
+    let program = r#"
+    #[oracle(pairs)]
+    unconstrained fn pairs() -> [(Field, Field)] {}
+
+    comptime fn main() {
+        let _ = pairs();
+    }
+    "#;
+    for semantic_length in [0, 2] {
+        let outputs = vec![single(semantic_length), array(&[1, 2, 3, 4, 5])];
+        let (result, _) = interpret_with_oracle(program, Ok(outputs));
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, InterpreterError::OracleCallFailed { oracle, message, .. }
+                if oracle == "pairs" && message == "Returned data does not match vector element size"),
+            "unexpected error with semantic length {semantic_length}: {error:?}"
+        );
+    }
+}

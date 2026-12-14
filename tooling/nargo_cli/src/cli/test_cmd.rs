@@ -40,6 +40,7 @@ use nargo::{
     FuzzExecutionConfig, FuzzFolderConfig,
     foreign_calls::{
         ComptimeForeignCallExecutor, DefaultForeignCallBuilder, OracleResolverUrl, layers,
+        transcript::LoggingForeignCallExecutor,
     },
     insert_all_files_for_workspace_into_file_manager,
     ops::{FuzzConfig, TestForeignCallExecutor, TestStatus, report_errors},
@@ -618,20 +619,28 @@ impl<'a> TestRunner<'a> {
         // as when the test is executed, and an oracle nothing handles gets no values back, as it
         // does then. `print` is handled by the interpreter, so the executor's own output is
         // never written to.
+        // The executor is shared so that, once the test has run, it can tell whether the test's
+        // last oracle call was one nothing handled.
         let foreign_calls = self
             .foreign_call_builder(io::sink(), test)
             .build_with_base::<_, FieldElement>(layers::Unhandled);
-        let foreign_calls = TestForeignCallExecutor::new(foreign_calls);
+        let foreign_calls = Rc::new(RefCell::new(TestForeignCallExecutor::new(foreign_calls)));
+        let logged_foreign_calls = LoggingForeignCallExecutor::new(
+            foreign_calls.clone(),
+            nargo::ops::test_foreign_call_log(),
+        );
         // Each test extends its own copy of what elaboration evaluated, so its coverage does
         // not include the tests which ran against this context before it.
         let mut comptime_io = ComptimeIo {
             output: Some(output.clone()),
             evaluation_tracker: tracker_after_elaboration.clone(),
-            oracle_executor: Some(Box::new(ComptimeForeignCallExecutor::new(foreign_calls))),
+            oracle_executor: Some(Box::new(ComptimeForeignCallExecutor::new(logged_foreign_calls))),
         };
 
         let result = context.interpret_function(test_function.id, Vec::new(), &mut comptime_io);
         let status = nargo::ops::test_status_comptime_interpret_result(result, test_function);
+        let status =
+            nargo::ops::skip_failure_after_unknown_foreign_call(status, &foreign_calls.borrow());
 
         let evaluation_tracker = comptime_io.evaluation_tracker.take();
         // Release the interpreter's handle on the output so it can be taken back.

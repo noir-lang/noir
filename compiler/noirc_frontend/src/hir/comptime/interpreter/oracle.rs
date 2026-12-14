@@ -285,8 +285,8 @@ fn unflatten_output(
                 .ok_or_else(|| unsupported_return(element_type, location))?;
 
             // The same rules as Brillig: a zero-sized element type has only the semantic length
-            // to go by, and otherwise the length is the number of whole elements in the data. A
-            // semantic length of 0 is taken to mean the oracle did not set it.
+            // to go by, and otherwise the data must hold a whole number of elements, which is the
+            // length. A semantic length of 0 is taken to mean the oracle did not set it.
             let length = match fields.len().checked_div(element_size) {
                 None if !fields.is_empty() => {
                     return Err(OutputError::Malformed(
@@ -294,6 +294,11 @@ fn unflatten_output(
                     ));
                 }
                 None => semantic_length,
+                Some(_) if fields.len() % element_size != 0 => {
+                    return Err(OutputError::Malformed(
+                        "Returned data does not match vector element size".to_string(),
+                    ));
+                }
                 Some(calculated_length) => {
                     let calculated_length = calculated_length as u32;
                     if semantic_length != 0 && semantic_length != calculated_length {

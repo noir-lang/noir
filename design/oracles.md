@@ -24,7 +24,9 @@ oracle: the result of compilation must not depend on an external process.
 - `nargo test` gives interpreted tests (`--force-comptime`, and `--coverage` for tests without
 arguments) the same foreign call executor as executed tests: mocks, then `--oracle-resolver` if
 given. An oracle that nothing answers gets no values back, as when the test is executed: that is
-fine for an oracle returning unit, and fails the test for any other.
+fine for an oracle returning unit, and fails the test for any other. A failed oracle call is a
+test failure, not a compile error, and `NARGO_TEST_FOREIGN_CALL_LOG` and
+`NARGO_IGNORE_TEST_FAILURES_FROM_FOREIGN_CALLS` apply as they do to executed tests.
 - The executor sees the layout Brillig uses for foreign calls, so the same mocks and resolvers
 serve both: a scalar is one `Single` param, an array or string one `Array` param of its
 flattened elements, a vector a `Single` length followed by an `Array`, and a struct or tuple the
