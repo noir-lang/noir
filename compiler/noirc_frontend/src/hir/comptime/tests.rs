@@ -1,13 +1,16 @@
 #![cfg(test)]
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
+use acvm::{FieldElement, acir::brillig::ForeignCallParam};
 use fm::{FileId, FileManager};
 use noirc_errors::Location;
 
 use super::errors::InterpreterError;
 use super::value::Value;
-use super::{ComptimeIo, Interpreter};
+use super::{ComptimeIo, ComptimeOracleExecutor, Interpreter};
 use crate::elaborator::{Elaborator, ElaboratorOptions};
 use crate::hir::CheckState;
 use crate::hir::def_collector::dc_crate::{CompilationError, DefCollector};
@@ -24,6 +27,16 @@ use crate::parse_program;
 /// builtins need to be tested.
 pub(crate) fn with_interpreter<T>(
     src: &str,
+    f: impl FnOnce(&mut Interpreter, FuncId, &[CompilationError]) -> T,
+) -> T {
+    with_interpreter_and_io(src, ComptimeIo::stdout(), f)
+}
+
+/// Like [`with_interpreter`], with the interpreter writing to and calling oracles through
+/// `comptime_io`.
+fn with_interpreter_and_io<T>(
+    src: &str,
+    mut comptime_io: ComptimeIo,
     f: impl FnOnce(&mut Interpreter, FuncId, &[CompilationError]) -> T,
 ) -> T {
     let file = FileId::default();
@@ -70,7 +83,6 @@ pub(crate) fn with_interpreter<T>(
 
     let main = context.def_maps[&krate].main_function().expect("Expected 'main' function");
 
-    let mut comptime_io = ComptimeIo::stdout();
     let mut elaborator = Elaborator::elaborate_and_return_self(
         &mut context,
         krate,
@@ -545,4 +557,204 @@ fn main() {
         assert!(has_type_mismatch, "Expected a TypeMismatch error (expected u32, found Field)");
         assert_eq!(errors.len(), 1, "Expected exactly one error");
     });
+}
+
+type OracleCalls = Vec<(String, Vec<ForeignCallParam<FieldElement>>)>;
+
+/// An oracle executor which records each call and answers every one with `outputs`.
+struct RecordingOracleExecutor {
+    calls: Rc<RefCell<OracleCalls>>,
+    outputs: Result<Vec<ForeignCallParam<FieldElement>>, String>,
+}
+
+impl ComptimeOracleExecutor for RecordingOracleExecutor {
+    fn execute(
+        &mut self,
+        name: &str,
+        inputs: Vec<ForeignCallParam<FieldElement>>,
+    ) -> Result<Vec<ForeignCallParam<FieldElement>>, String> {
+        self.calls.borrow_mut().push((name.to_string(), inputs));
+        self.outputs.clone()
+    }
+}
+
+/// Runs `main` with an oracle executor answering every oracle call with `outputs`, returning
+/// the result and the calls the executor received.
+fn interpret_with_oracle(
+    src: &str,
+    outputs: Result<Vec<ForeignCallParam<FieldElement>>, String>,
+) -> (Result<Value, InterpreterError>, OracleCalls) {
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let executor = RecordingOracleExecutor { calls: calls.clone(), outputs };
+    let comptime_io =
+        ComptimeIo { oracle_executor: Some(Box::new(executor)), ..ComptimeIo::stdout() };
+    let result = with_interpreter_and_io(src, comptime_io, |interpreter, main, errors| {
+        assert_eq!(errors.len(), 0, "{errors:?}");
+        interpreter.call_function(main, Vec::new(), Default::default(), Location::dummy())
+    });
+    let calls = calls.borrow().clone();
+    (result, calls)
+}
+
+fn single(value: i128) -> ForeignCallParam<FieldElement> {
+    ForeignCallParam::Single(FieldElement::from(value))
+}
+
+fn array(values: &[i128]) -> ForeignCallParam<FieldElement> {
+    ForeignCallParam::Array(values.iter().map(|value| FieldElement::from(*value)).collect())
+}
+
+#[test]
+fn oracle_arguments_are_flattened_like_in_brillig() {
+    let program = r#"
+    struct Point { x: Field, y: u8 }
+
+    #[oracle(record)]
+    unconstrained fn record(
+        a: bool,
+        b: i8,
+        s: str<2>,
+        points: [Point; 2],
+        v: [u32],
+        t: (Field, Point),
+        u: (),
+    ) {}
+
+    comptime fn main() {
+        record(
+                true,
+                -1,
+                "hi",
+                [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }],
+                @[5, 6],
+                (7, Point { x: 8, y: 9 }),
+                (),
+            )
+    }
+    "#;
+    let (result, calls) = interpret_with_oracle(program, Ok(Vec::new()));
+    assert_eq!(result.unwrap(), Value::Unit);
+    let expected = vec![
+        single(1),
+        // Signed integers are passed in two's complement form.
+        single(255),
+        array(&[104, 105]),
+        array(&[1, 2, 3, 4]),
+        single(2),
+        array(&[5, 6]),
+        single(7),
+        single(8),
+        single(9),
+    ];
+    assert_eq!(calls, vec![("record".to_string(), expected)]);
+}
+
+#[test]
+fn oracle_outputs_are_unflattened_like_in_brillig() {
+    let program = r#"
+    struct Point { x: Field, y: i8 }
+
+    #[oracle(get)]
+    unconstrained fn get() -> (Point, [Point; 2], [u32], str<2>, bool) {}
+
+    comptime fn main() -> pub (Point, [Point; 2], u32, u32, str<2>, bool) {
+        let (point, points, vector, string, boolean) = get();
+        (point, points, vector[0], vector[1], string, boolean)
+    }
+    "#;
+    let outputs = vec![
+        single(1),
+        single(255),
+        array(&[2, 3, 4, 5]),
+        single(2),
+        array(&[6, 7]),
+        array(&[104, 105]),
+        single(1),
+    ];
+    let (result, _) = interpret_with_oracle(program, Ok(outputs));
+    let Value::Tuple(elements) = result.unwrap() else { panic!("expected a tuple") };
+    let elements: Vec<Value> = elements.iter().map(|element| element.borrow().clone()).collect();
+
+    let Value::Struct(point, _) = &elements[0] else { panic!("expected a struct") };
+    assert_eq!(*point[&"x".to_string()].borrow(), Value::field(1u128.into()));
+    assert_eq!(*point[&"y".to_string()].borrow(), Value::i8(-1));
+
+    let Value::Array(points, _) = &elements[1] else { panic!("expected an array") };
+    let Value::Struct(second, _) = &points[1] else { panic!("expected a struct") };
+    assert_eq!(*second[&"x".to_string()].borrow(), Value::field(4u128.into()));
+    assert_eq!(*second[&"y".to_string()].borrow(), Value::i8(5));
+
+    assert_eq!(elements[2], Value::u32(6));
+    assert_eq!(elements[3], Value::u32(7));
+    assert_eq!(elements[4], Value::String(b"hi".to_vec().into()));
+    assert_eq!(elements[5], Value::Bool(true));
+}
+
+#[test]
+fn oracle_executor_error_fails_the_call() {
+    let program = r#"
+    #[oracle(missing)]
+    unconstrained fn missing() -> Field {}
+
+    comptime fn main() -> pub Field {
+        missing()
+    }
+    "#;
+    let (result, _) = interpret_with_oracle(program, Err("no handler".to_string()));
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, InterpreterError::OracleCallFailed { oracle, message, .. }
+            if oracle == "missing" && message == "no handler"),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn oracle_returning_too_few_values_fails_the_call() {
+    let program = r#"
+    #[oracle(pair)]
+    unconstrained fn pair() -> (Field, Field) {}
+
+    comptime fn main() -> pub (Field, Field) {
+        pair()
+    }
+    "#;
+    let (result, _) = interpret_with_oracle(program, Ok(vec![single(1)]));
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, InterpreterError::OracleCallFailed { oracle, .. } if oracle == "pair"),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn oracle_returning_out_of_range_integer_fails_the_call() {
+    let program = r#"
+    #[oracle(byte)]
+    unconstrained fn byte() -> u8 {}
+
+    comptime fn main() -> pub u8 {
+        byte()
+    }
+    "#;
+    let (result, _) = interpret_with_oracle(program, Ok(vec![single(256)]));
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, InterpreterError::OracleCallFailed { oracle, .. } if oracle == "byte"),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn oracle_without_executor_is_unimplemented() {
+    let program = r#"
+    #[oracle(missing)]
+    unconstrained fn missing() -> Field {}
+
+    comptime fn main() -> pub Field {
+        missing()
+    }
+    "#;
+    let error = interpret_expect_error(program);
+    assert!(matches!(error, InterpreterError::Unimplemented { .. }), "unexpected error: {error:?}");
 }

@@ -441,13 +441,13 @@ pub fn check_expected_failure_message(
 }
 
 /// A specialized foreign call executor which tracks whether it has encountered any unknown foreign calls
-pub(crate) struct TestForeignCallExecutor<E> {
+pub struct TestForeignCallExecutor<E> {
     executor: E,
     encountered_unknown_foreign_call: bool,
 }
 
 impl<E> TestForeignCallExecutor<E> {
-    pub(crate) fn new(executor: E) -> Self {
+    pub fn new(executor: E) -> Self {
         Self { executor, encountered_unknown_foreign_call: false }
     }
 }

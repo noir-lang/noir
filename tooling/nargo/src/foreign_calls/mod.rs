@@ -2,6 +2,7 @@ use acvm::{acir::brillig::ForeignCallResult, pwg::ForeignCallWaitInfo};
 use noirc_printable_type::TryFromParamsError;
 use thiserror::Error;
 
+pub mod comptime;
 pub mod layers;
 pub mod mocker;
 pub mod oracle_resolver_url;
@@ -11,6 +12,7 @@ pub mod transcript;
 pub mod default;
 #[cfg(feature = "rpc")]
 pub mod rpc;
+pub use comptime::ComptimeForeignCallExecutor;
 pub use default::DefaultForeignCallBuilder;
 #[cfg(feature = "rpc")]
 pub use default::DefaultForeignCallExecutor;

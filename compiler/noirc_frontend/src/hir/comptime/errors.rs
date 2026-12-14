@@ -232,6 +232,11 @@ pub enum InterpreterError {
         item: String,
         location: Location,
     },
+    OracleCallFailed {
+        oracle: String,
+        message: String,
+        location: Location,
+    },
     InvalidInComptimeContext {
         item: String,
         location: Location,
@@ -377,6 +382,7 @@ impl InterpreterError {
             | InterpreterError::UnsupportedTopLevelItemUnquote { location, .. }
             | InterpreterError::ComptimeDependencyCycle { location, .. }
             | InterpreterError::Unimplemented { location, .. }
+            | InterpreterError::OracleCallFailed { location, .. }
             | InterpreterError::InvalidInComptimeContext { location, .. }
             | InterpreterError::NoImpl { location, .. }
             | InterpreterError::TraitImplMethodCalledBeforeItsImpl { location, .. }
@@ -680,6 +686,10 @@ impl<'a> From<&'a InterpreterError> for CustomDiagnostic {
             }
             InterpreterError::Unimplemented { item, location } => {
                 let msg = format!("{item} is currently unimplemented");
+                CustomDiagnostic::simple_error(msg, String::new(), *location)
+            }
+            InterpreterError::OracleCallFailed { oracle, message, location } => {
+                let msg = format!("Oracle call to `{oracle}` failed: {message}");
                 CustomDiagnostic::simple_error(msg, String::new(), *location)
             }
             InterpreterError::InvalidInComptimeContext { item, location, explanation } => {
