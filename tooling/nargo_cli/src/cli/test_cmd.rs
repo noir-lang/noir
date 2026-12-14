@@ -28,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use acvm::FieldElement;
 use bn254_blackbox_solver::Bn254BlackBoxSolver;
 use clap::Args;
 use fm::FileManager;
@@ -37,9 +38,12 @@ use formatters::{
 };
 use nargo::{
     FuzzExecutionConfig, FuzzFolderConfig,
-    foreign_calls::{DefaultForeignCallBuilder, OracleResolverUrl},
+    foreign_calls::{
+        ComptimeForeignCallExecutor, DefaultForeignCallBuilder, OracleResolverUrl, layers,
+        transcript::LoggingForeignCallExecutor,
+    },
     insert_all_files_for_workspace_into_file_manager,
-    ops::{FuzzConfig, TestStatus, report_errors},
+    ops::{FuzzConfig, TestForeignCallExecutor, TestStatus, report_errors},
     package::Package,
     parse_all, prepare_package,
     workspace::Workspace,
@@ -151,7 +155,8 @@ pub(crate) struct TestCommand {
 
     /// Force comptime execution
     ///
-    /// This only works with tests that don't have arguments and don't call Oracles.
+    /// This only works with tests that don't have arguments. Oracle calls are resolved through
+    /// mocks and `--oracle-resolver`, as when the test is executed.
     #[arg(long, hide = true)]
     force_comptime: bool,
 
@@ -610,15 +615,32 @@ impl<'a> TestRunner<'a> {
         test_function: &TestFunction,
     ) -> TestOutcome {
         let output = Rc::new(RefCell::new(Vec::new()));
+        // Oracles the interpreter does not handle itself go to the same mocks and oracle resolver
+        // as when the test is executed, and an oracle nothing handles gets no values back, as it
+        // does then. `print` is handled by the interpreter, so the executor's own output is
+        // never written to.
+        // The executor is shared so that, once the test has run, it can tell whether the test's
+        // last oracle call was one nothing handled.
+        let foreign_calls = self
+            .foreign_call_builder(io::sink(), test)
+            .build_with_base::<_, FieldElement>(layers::Unhandled);
+        let foreign_calls = Rc::new(RefCell::new(TestForeignCallExecutor::new(foreign_calls)));
+        let logged_foreign_calls = LoggingForeignCallExecutor::new(
+            foreign_calls.clone(),
+            nargo::ops::test_foreign_call_log(),
+        );
         // Each test extends its own copy of what elaboration evaluated, so its coverage does
         // not include the tests which ran against this context before it.
         let mut comptime_io = ComptimeIo {
             output: Some(output.clone()),
             evaluation_tracker: tracker_after_elaboration.clone(),
+            oracle_executor: Some(Box::new(ComptimeForeignCallExecutor::new(logged_foreign_calls))),
         };
 
         let result = context.interpret_function(test_function.id, Vec::new(), &mut comptime_io);
         let status = nargo::ops::test_status_comptime_interpret_result(result, test_function);
+        let status =
+            nargo::ops::skip_failure_after_unknown_foreign_call(status, &foreign_calls.borrow());
 
         let evaluation_tracker = comptime_io.evaluation_tracker.take();
         // Release the interpreter's handle on the output so it can be taken back.
@@ -650,25 +672,23 @@ impl<'a> TestRunner<'a> {
             test.package_name.clone(),
             &self.args.compile_options,
             self.fuzz_config(),
-            |output, base| {
-                DefaultForeignCallBuilder {
-                    output,
-                    enable_mocks: true,
-                    resolver_url: self
-                        .args
-                        .oracle_resolver
-                        .as_ref()
-                        .map(|url| url.as_str().to_string()),
-                    root_path: Some(self.workspace.root_dir.clone()),
-                    package_name: Some(test.package_name.clone()),
-                }
-                .build_with_base(base)
-            },
+            |output, base| self.foreign_call_builder(output, test).build_with_base(base),
         );
 
         let output =
             String::from_utf8(output_buffer).expect("output buffer should contain valid utf8");
         TestOutcome { status, output, coverage: None }
+    }
+
+    /// The foreign calls a test can make: mocks, plus the oracle resolver if one was given.
+    fn foreign_call_builder<W>(&self, output: W, test: &Test<'a>) -> DefaultForeignCallBuilder<W> {
+        DefaultForeignCallBuilder {
+            output,
+            enable_mocks: true,
+            resolver_url: self.args.oracle_resolver.as_ref().map(|url| url.as_str().to_string()),
+            root_path: Some(self.workspace.root_dir.clone()),
+            package_name: Some(test.package_name.clone()),
+        }
     }
 
     fn fuzz_config(&self) -> FuzzConfig {

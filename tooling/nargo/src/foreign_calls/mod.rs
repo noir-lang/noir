@@ -1,7 +1,10 @@
+use std::{cell::RefCell, rc::Rc};
+
 use acvm::{acir::brillig::ForeignCallResult, pwg::ForeignCallWaitInfo};
 use noirc_printable_type::TryFromParamsError;
 use thiserror::Error;
 
+pub mod comptime;
 pub mod layers;
 pub mod mocker;
 pub mod oracle_resolver_url;
@@ -11,6 +14,7 @@ pub mod transcript;
 pub mod default;
 #[cfg(feature = "rpc")]
 pub mod rpc;
+pub use comptime::ComptimeForeignCallExecutor;
 pub use default::DefaultForeignCallBuilder;
 #[cfg(feature = "rpc")]
 pub use default::DefaultForeignCallExecutor;
@@ -24,6 +28,20 @@ pub trait ForeignCallExecutor<F> {
         &mut self,
         foreign_call: &ForeignCallWaitInfo<F>,
     ) -> Result<ForeignCallResult<F>, ForeignCallError>;
+}
+
+/// Lets an executor be used through a shared handle, so its state can be inspected after it was
+/// handed to something which takes ownership of its executor.
+impl<E, F> ForeignCallExecutor<F> for Rc<RefCell<E>>
+where
+    E: ForeignCallExecutor<F>,
+{
+    fn execute(
+        &mut self,
+        foreign_call: &ForeignCallWaitInfo<F>,
+    ) -> Result<ForeignCallResult<F>, ForeignCallError> {
+        self.borrow_mut().execute(foreign_call)
+    }
 }
 
 #[derive(Debug, Error)]

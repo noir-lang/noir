@@ -88,6 +88,7 @@ mod foreign;
 mod frame;
 pub(crate) use frame::Frame;
 mod infix;
+mod oracle;
 mod tracker;
 pub use tracker::EvaluationTracker;
 mod unquote;
@@ -391,7 +392,8 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
 
     /// Calls a builtin, foreign, or oracle function (not all oracles are supported).
     ///
-    /// This will ignore any oracles starting with "__debug"
+    /// This will ignore any oracles starting with "__debug". Oracles other than `print` go to the
+    /// elaborator's oracle executor, if it has one.
     fn call_special(
         &mut self,
         function: FuncId,
@@ -429,8 +431,8 @@ impl<'local, 'interner> Interpreter<'local, 'interner> {
             } else if oracle.starts_with("__debug") {
                 Ok(Value::Unit)
             } else {
-                let item = format!("Comptime evaluation for oracle functions like '{oracle}'");
-                Err(InterpreterError::Unimplemented { item, location })
+                let oracle = oracle.clone();
+                self.call_oracle(&oracle, arguments, &return_type, location)
             }
         } else {
             let name = self.elaborator.interner.function_name(&function);

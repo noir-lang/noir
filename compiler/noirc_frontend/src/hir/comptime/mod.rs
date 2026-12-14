@@ -27,7 +27,7 @@ pub use integer::Integer;
 pub(crate) use integer::{bigint_to_field, field_to_signed_bigint};
 pub(crate) use interpreter::evaluate_cast_one_step;
 pub use interpreter::{EvaluationTracker, Interpreter};
-pub use io::ComptimeIo;
+pub use io::{ComptimeIo, ComptimeOracleExecutor};
 pub(crate) use scopes::ComptimeScopes;
 pub use value::{FormatStringFragment, Value};
 use value_cell::ValueCell;

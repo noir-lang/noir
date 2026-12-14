@@ -163,6 +163,7 @@ impl<'context> Elaborator<'context> {
             self.files,
             self.interpreter_output,
             self.evaluation_tracker.as_deref_mut(),
+            super::reborrow_oracle_executor(self.oracle_executor.as_deref_mut()),
             self.required_unstable_features,
             self.unresolved_globals,
             self.crate_id,

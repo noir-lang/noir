@@ -396,7 +396,7 @@ fn write_output_footer(
     writeln!(writer, "{}", "-".repeat(name_len + "---  stdout ---".len()))
 }
 
-/// Lists the package's failed tests, then how many tests passed and failed.
+/// Lists the package's failed tests, then how many tests passed, were skipped and failed.
 fn write_package_summary(
     writer: &mut StandardStreamLock<'_>,
     package_name: &str,
@@ -418,28 +418,31 @@ fn write_package_summary(
 
     write!(writer, "[{package_name}] ")?;
 
-    let count_all = test_results.len();
     let count_failed = failed_tests.len();
-    let plural = if count_all == 1 { "" } else { "s" };
-    if count_failed == 0 {
-        writer.set_color(ColorSpec::new().set_fg(Some(Color::Green)))?;
-        write!(writer, "{count_all} test{plural} passed")?;
-        writer.reset()?;
-        writeln!(writer)?;
-    } else {
-        let count_passed = count_all - count_failed;
-        let plural_failed = if count_failed == 1 { "" } else { "s" };
-        let plural_passed = if count_passed == 1 { "" } else { "s" };
+    let count_skipped =
+        test_results.iter().filter(|result| matches!(result.status, TestStatus::Skipped)).count();
+    let count_passed = test_results.len() - count_failed - count_skipped;
 
-        if count_passed != 0 {
-            writer.set_color(ColorSpec::new().set_fg(Some(Color::Green)))?;
-            write!(writer, "{count_passed} test{plural_passed} passed, ")?;
+    // A skipped test did not run, so it is counted apart from the tests which passed. An empty
+    // package reports that its 0 tests passed.
+    let counts = [
+        (count_passed, "passed", Color::Green),
+        (count_skipped, "skipped", Color::Yellow),
+        (count_failed, "failed", Color::Red),
+    ];
+    let shown = counts.into_iter().filter(|(count, outcome, _)| {
+        *count != 0 || (*outcome == "passed" && test_results.is_empty())
+    });
+    for (index, (count, outcome, color)) in shown.enumerate() {
+        if index != 0 {
+            write!(writer, ", ")?;
         }
-
-        writer.set_color(ColorSpec::new().set_fg(Some(Color::Red)))?;
-        writeln!(writer, "{count_failed} test{plural_failed} failed")?;
+        let plural = if count == 1 { "" } else { "s" };
+        writer.set_color(ColorSpec::new().set_fg(Some(color)))?;
+        write!(writer, "{count} test{plural} {outcome}")?;
         writer.reset()?;
     }
+    writeln!(writer)?;
 
     Ok(())
 }

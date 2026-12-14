@@ -58,7 +58,9 @@ use crate::{
     graph::CrateId,
     hir::{
         CheckState, Context,
-        comptime::{ComptimeError, ComptimeIo, EvaluationTracker, InterpreterError},
+        comptime::{
+            ComptimeError, ComptimeIo, ComptimeOracleExecutor, EvaluationTracker, InterpreterError,
+        },
         def_collector::{
             dc_crate::{
                 CollectedItems, CompilationError, CompilationErrors, UnresolvedFunctions,
@@ -198,6 +200,7 @@ pub struct Elaborator<'context> {
     pub(crate) files: &'context FileMap,
     pub(crate) interpreter_output: &'context Option<Rc<RefCell<dyn std::io::Write>>>,
     pub(crate) evaluation_tracker: Option<&'context mut EvaluationTracker>,
+    pub(crate) oracle_executor: Option<&'context mut dyn ComptimeOracleExecutor>,
 
     required_unstable_features: &'context BTreeMap<CrateId, Vec<UnstableFeature>>,
 
@@ -244,6 +247,17 @@ pub struct Elaborator<'context> {
     session: ElaborationSession,
 }
 
+/// Shortens the lifetime bound of an oracle executor so a borrow of it can be handed to an
+/// elaborator which lives for less time than the executor.
+fn reborrow_oracle_executor<'a>(
+    executor: Option<&'a mut (dyn ComptimeOracleExecutor + '_)>,
+) -> Option<&'a mut (dyn ComptimeOracleExecutor + 'a)> {
+    match executor {
+        Some(executor) => Some(executor),
+        None => None,
+    }
+}
+
 #[derive(Copy, Clone)]
 pub enum ElaborateReason {
     /// A function attribute generated an item that's being elaborated.
@@ -276,6 +290,7 @@ impl<'context> Elaborator<'context> {
         files: &'context FileMap,
         interpreter_output: &'context Option<Rc<RefCell<dyn std::io::Write>>>,
         evaluation_tracker: Option<&'context mut EvaluationTracker>,
+        oracle_executor: Option<&'context mut dyn ComptimeOracleExecutor>,
         required_unstable_features: &'context BTreeMap<CrateId, Vec<UnstableFeature>>,
         unresolved_globals: &'context mut Deferred<GlobalId, UnresolvedGlobal>,
         crate_id: CrateId,
@@ -294,6 +309,7 @@ impl<'context> Elaborator<'context> {
             files,
             interpreter_output,
             evaluation_tracker,
+            oracle_executor,
             required_unstable_features,
             unresolved_globals,
             item: ItemContext::new(ModuleContext::in_module(initial_module)),
@@ -327,6 +343,7 @@ impl<'context> Elaborator<'context> {
             context.file_manager.as_file_map(),
             &comptime_io.output,
             comptime_io.evaluation_tracker.as_mut(),
+            reborrow_oracle_executor(comptime_io.oracle_executor.as_deref_mut()),
             &context.required_unstable_features,
             &mut state.unresolved_globals,
             crate_id,
