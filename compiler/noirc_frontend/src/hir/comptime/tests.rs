@@ -758,3 +758,20 @@ fn oracle_without_executor_is_unimplemented() {
     let error = interpret_expect_error(program);
     assert!(matches!(error, InterpreterError::Unimplemented { .. }), "unexpected error: {error:?}");
 }
+
+#[test]
+fn oracle_returning_max_u128_succeeds() {
+    let program = r#"
+    #[oracle(max)]
+    unconstrained fn max() -> u128 {}
+
+    comptime fn main() -> pub u128 {
+        max()
+    }
+    "#;
+    let (result, _) = interpret_with_oracle(
+        program,
+        Ok(vec![ForeignCallParam::Single(FieldElement::from(u128::MAX))]),
+    );
+    assert_eq!(result.unwrap(), Value::u128(u128::MAX));
+}

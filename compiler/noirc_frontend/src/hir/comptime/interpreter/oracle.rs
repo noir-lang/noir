@@ -444,7 +444,8 @@ fn scalar_from_field(field: FieldElement, typ: &Type) -> Result<Value, OutputErr
         Type::FieldElement => Value::field(field),
         Type::Integer(signedness, bit_size) => {
             let raw = raw()?;
-            if raw >> bit_size.bit_size() != 0 && *bit_size != IntegerBitSize::HundredTwentyEight {
+            // A shift by 128 overflows a `u128`, and every `u128` fits in 128 bits anyway.
+            if raw.checked_shr(bit_size.bit_size().into()).is_some_and(|high_bits| high_bits != 0) {
                 return Err(out_of_range());
             }
             // Signed integers are passed in two's complement form, like in Brillig.
