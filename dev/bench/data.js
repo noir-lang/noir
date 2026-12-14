@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797278487226,
+  "lastUpdate": 1797279761324,
   "repoUrl": "https://github.com/noir-lang/noir",
   "entries": {
     "Compilation Memory": [
@@ -25921,48 +25921,6 @@ window.BENCHMARK_DATA = {
       {
         "commit": {
           "author": {
-            "email": "49558828+AztecBot@users.noreply.github.com",
-            "name": "Aztec Bot",
-            "username": "AztecBot"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "17983bc479ff23d75407002e273da2199d6e446c",
-          "message": "chore(bench): add fp12_tower compile benchmark (#14200)",
-          "timestamp": "2026-11-19T19:33:33Z",
-          "tree_id": "3ecd5d393ee798f38e4c7c1702454098392f0619",
-          "url": "https://github.com/noir-lang/noir/commit/17983bc479ff23d75407002e273da2199d6e446c"
-        },
-        "date": 1795122813060,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "purely_sequential_opcodes",
-            "value": 165587,
-            "range": "± 409",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_opcodes",
-            "value": 139975,
-            "range": "± 330",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_batch_inversion_opcodes",
-            "value": 2214262,
-            "range": "± 939",
-            "unit": "ns/iter"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
             "email": "49699333+dependabot[bot]@users.noreply.github.com",
             "name": "dependabot[bot]",
             "username": "dependabot[bot]"
@@ -28014,6 +27972,48 @@ window.BENCHMARK_DATA = {
             "name": "perfectly_parallel_batch_inversion_opcodes",
             "value": 2208000,
             "range": "± 38252",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49558828+AztecBot@users.noreply.github.com",
+            "name": "Aztec Bot",
+            "username": "AztecBot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "40419287b4ba175f9ba58791f5fdb5bdd3cded3e",
+          "message": "feat(test): resolve oracles in comptime-interpreted tests(`--coverage`, `--force-comptime`)  (#14293)",
+          "timestamp": "2026-12-14T19:26:12Z",
+          "tree_id": "40399741c6d87869d1c9cd88e96c385b3314a68f",
+          "url": "https://github.com/noir-lang/noir/commit/40419287b4ba175f9ba58791f5fdb5bdd3cded3e"
+        },
+        "date": 1797279757569,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "purely_sequential_opcodes",
+            "value": 142698,
+            "range": "± 344",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_opcodes",
+            "value": 116834,
+            "range": "± 287",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_batch_inversion_opcodes",
+            "value": 2001710,
+            "range": "± 3142",
             "unit": "ns/iter"
           }
         ]
