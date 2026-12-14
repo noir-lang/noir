@@ -101,9 +101,14 @@ impl<Registers: RegisterAllocator> BrilligBlock<'_, Registers> {
         dfg: &DataFlowGraph,
     ) {
         let mut subitem_to_repeat_variables = Vec::with_capacity(item_types.len());
-        for subitem_id in item_to_repeat {
+        for &subitem_id in &item_to_repeat {
             subitem_to_repeat_variables.push(self.convert_ssa_value(subitem_id, dfg));
         }
+
+        // Reserve headroom for loop bounds, step/subitem pointers, and `codegen_for_loop` temps,
+        // keeping the materialized subitem registers pinned.
+        let transient_needed = if item_types.len() > 1 { 5 } else { 3 };
+        self.ensure_register_capacity_excluding(transient_needed, &item_to_repeat);
 
         // Initialize loop bound with the array length
         let end_pointer_variable = self
@@ -349,6 +354,11 @@ impl<Registers: RegisterAllocator> BrilligBlock<'_, Registers> {
         // Constants are assumed to have been offset just before Brillig gen.
         let has_offset = dfg.brillig_arrays_offset && dfg.get_numeric_constant(index).is_some();
 
+        // Reserve headroom for the items pointer temporary when `has_offset` is false.
+        if !has_offset {
+            self.ensure_register_capacity_excluding(1, &[result_id, array, index]);
+        }
+
         self.convert_ssa_array_get(
             array_variable,
             index_variable,
@@ -375,6 +385,12 @@ impl<Registers: RegisterAllocator> BrilligBlock<'_, Registers> {
 
         // Constants are assumed to have been offset just before Brillig gen.
         let has_offset = dfg.brillig_arrays_offset && dfg.get_numeric_constant(index).is_some();
+
+        // Reserve headroom for the items pointer (when `!has_offset`) and the offset store address.
+        self.ensure_register_capacity_excluding(
+            if has_offset { 1 } else { 2 },
+            &[array, index, value, result_id],
+        );
 
         self.convert_ssa_array_set(
             source_variable,
@@ -435,6 +451,12 @@ impl<Registers: RegisterAllocator> BrilligBlock<'_, Registers> {
         let array_or_vector = self.convert_ssa_value(value, dfg);
         let array_register = array_or_vector.extract_register();
 
+        // Reserve headroom for `rc_register` plus debug assertion temporaries (`zero`, `condition`).
+        self.ensure_register_capacity_excluding(
+            if self.brillig_context.enable_debug_assertions() { 3 } else { 1 },
+            &[value],
+        );
+
         let rc_register = self.brillig_context.codegen_read_rc(array_register);
 
         // Ensure we're not incrementing from 0 back to 1
@@ -447,6 +469,12 @@ impl<Registers: RegisterAllocator> BrilligBlock<'_, Registers> {
     pub(crate) fn codegen_decrement_rc(&mut self, value: ValueId, dfg: &DataFlowGraph) {
         let array_or_vector = self.convert_ssa_value(value, dfg);
         let array_register = array_or_vector.extract_register();
+
+        // Reserve headroom for `rc_register` plus debug assertion temporaries (`zero`, `condition`).
+        self.ensure_register_capacity_excluding(
+            if self.brillig_context.enable_debug_assertions() { 3 } else { 1 },
+            &[value],
+        );
 
         let rc_register = self.brillig_context.codegen_read_rc(array_register);
 
