@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["ComptimeIo"]};
+window.SIDEBAR_ITEMS = {"struct":["ComptimeIo"],"trait":["ComptimeOracleExecutor"]};
