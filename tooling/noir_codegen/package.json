@@ -49,7 +49,7 @@
     "@noir-lang/noir_js": "workspace:*",
     "@types/chai": "^5",
     "@types/mocha": "^10.0.10",
-    "@types/node": "^22.20.5",
+    "@types/node": "^22.20.7",
     "@types/prettier": "^3.0.0",
     "chai": "^6.3.0",
     "eslint": "^10.15.0",
