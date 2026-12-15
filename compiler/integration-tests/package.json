@@ -34,11 +34,11 @@
     "@web/test-runner": "^1.0.1",
     "@web/test-runner-playwright": "^1.0.0",
     "buffer-esm": "^1.2.0",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "eslint-plugin-prettier": "^5.5.7",
     "ethers": "^6.17.0",
     "hardhat": "^3.22.0",
-    "prettier": "3.10.1",
+    "prettier": "3.10.2",
     "smol-toml": "^1.9.1",
     "toml": "^5.0.1",
     "tslog": "^5.5.0"
