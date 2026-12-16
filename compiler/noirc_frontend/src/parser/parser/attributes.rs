@@ -138,6 +138,10 @@ impl Parser<'_> {
             self.bump();
         }
 
+        if brackets_count > 0 {
+            self.expected_token(Token::RightBracket);
+        }
+
         let location = self.location_since(start_location);
         let kind = SecondaryAttributeKind::Tag(contents);
         let attr = SecondaryAttribute { kind, location };
@@ -594,7 +598,10 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        parser::{Parser, parser::tests::expect_no_errors},
+        parser::{
+            Parser,
+            parser::tests::{check_errors, expect_no_errors},
+        },
         token::{Attribute, FunctionAttributeKind, SecondaryAttributeKind, TestScope},
     };
 
@@ -942,5 +949,46 @@ mod tests {
             panic!("Expected meta attribute");
         };
         assert_eq!(contents, "foo bar");
+    }
+
+    #[test]
+    fn errors_on_unclosed_tag_attribute() {
+        let src = "
+        #['
+          ^ Expected a ']' but found end of input
+        ";
+        check_errors(src, |parser| parser.parse_attribute());
+    }
+
+    #[test]
+    fn errors_on_unclosed_tag_attribute_in_program() {
+        let src = "
+        fn main(x: pub Field) {
+            assert_eq(x, 5);
+        }
+
+        #['inline
+        assert_eq(x, 7);
+                       ^ Expected a ']' but found end of input
+        ";
+        check_errors(src, |parser| parser.parse_program());
+    }
+
+    #[test]
+    fn errors_on_unclosed_inner_tag_attribute() {
+        let src = "
+        #!['foo
+              ^ Expected a ']' but found end of input
+        ";
+        check_errors(src, |parser| parser.parse_inner_attribute());
+    }
+
+    #[test]
+    fn errors_on_unclosed_nested_bracket_tag_attribute() {
+        let src = "
+        #['foo[bar]
+                  ^ Expected a ']' but found end of input
+        ";
+        check_errors(src, |parser| parser.parse_attribute());
     }
 }
