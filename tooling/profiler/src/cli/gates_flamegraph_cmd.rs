@@ -82,7 +82,7 @@ fn run_with_provider<Provider: GatesProvider, Generator: FlamegraphGenerator>(
             circuit.function_name.clone()
         };
 
-        println!(
+        tracing::info!(
             "Opcode count: {}, Total gates by opcodes: {}, Circuit size: {}",
             func_gates.acir_opcodes,
             func_gates.gates_per_opcode.iter().sum::<usize>(),

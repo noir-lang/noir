@@ -35,10 +35,6 @@ pub(crate) struct ExecutionFlamegraphCommand {
     /// Outputs to stdout and skips generating a flamegraph.
     #[clap(long, default_value = "false")]
     sample_count: bool,
-
-    /// Enables additional logging
-    #[clap(long, default_value = "false")]
-    verbose: bool,
 }
 
 pub(crate) fn run(args: ExecutionFlamegraphCommand) -> eyre::Result<()> {
@@ -48,7 +44,6 @@ pub(crate) fn run(args: ExecutionFlamegraphCommand) -> eyre::Result<()> {
         &InfernoFlamegraphGenerator { count_name: "samples".to_string() },
         &args.output,
         args.sample_count,
-        args.verbose,
     )
 }
 
@@ -58,7 +53,6 @@ fn run_with_generator(
     flamegraph_generator: &impl FlamegraphGenerator,
     output_path: &Option<PathBuf>,
     print_sample_count: bool,
-    verbose: bool,
 ) -> eyre::Result<()> {
     let program =
         read_program_from_file(artifact_path).context("Error reading program from file")?;
@@ -75,9 +69,7 @@ fn run_with_generator(
 
     let initial_witness = program.abi.encode(&inputs_map, None)?;
 
-    if verbose {
-        println!("Executing...");
-    }
+    tracing::info!("Executing...");
 
     let solved_witness_stack_err = nargo::ops::execute_program_with_profiling(
         &program.bytecode,
@@ -107,9 +99,7 @@ fn run_with_generator(
         }
     };
 
-    if verbose {
-        println!("Executed");
-    }
+    tracing::info!("Executed");
 
     if print_sample_count {
         println!("{}", profiling_samples.len());
@@ -119,9 +109,7 @@ fn run_with_generator(
     // We place this logging output before the transforming and collection of the samples.
     // This is done because large traces can take some time, and can make it look
     // as if the profiler has stalled.
-    if verbose {
-        println!("Generating flamegraph for {} samples...", profiling_samples.len());
-    }
+    tracing::info!("Generating flamegraph for {} samples...", profiling_samples.len());
 
     let profiling_samples: Vec<BrilligExecutionSample> = profiling_samples
         .iter_mut()
@@ -156,9 +144,7 @@ fn run_with_generator(
         &Path::new(output_path).join(Path::new(&format!("{}_brillig_trace.svg", "main"))),
     )?;
 
-    if verbose {
-        println!("Generated flamegraph");
-    }
+    tracing::info!("Generated flamegraph");
 
     Ok(())
 }
@@ -260,7 +246,6 @@ mod tests {
                 &prover_toml_path,
                 &flamegraph_generator,
                 &Some(temp_dir.keep()),
-                false,
                 false,
             )
             .is_err()
