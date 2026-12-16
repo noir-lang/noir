@@ -445,7 +445,27 @@ impl<'a> Lexer<'a> {
 
         // Underscores needs to be stripped out before the literal can be converted to a `BigInt`.
         let mut integer_str = original_str.replace('_', "");
-        let type_suffix = Self::check_for_integer_type_suffix(&mut integer_str);
+        let type_suffix = if let Some((suffix, suffix_str)) =
+            Self::check_for_integer_type_suffix(&mut integer_str)
+        {
+            // For hex literals, reject type suffixes whose leading character is also a hex
+            // digit (e.g. `Field`) unless an `_` explicitly separates the hex body from the
+            // suffix (`0xFF_Field` vs ambiguous `0xFField` -> `0xF`).
+            if integer_str.starts_with("0x")
+                && suffix_str.starts_with(|ch: char| ch.is_ascii_hexdigit())
+                && !original_str
+                    .strip_suffix(suffix_str)
+                    .is_some_and(|prefix| prefix.ends_with('_'))
+            {
+                return Err(LexerErrorKind::InvalidIntegerLiteral {
+                    location: self.location(Span::inclusive(start, end)),
+                    found: original_str,
+                });
+            }
+            Some(suffix)
+        } else {
+            None
+        };
 
         let bigint_result = match integer_str.strip_prefix("0x") {
             Some(integer_str) => BigInt::from_str_radix(integer_str, 16),
@@ -478,9 +498,11 @@ impl<'a> Lexer<'a> {
         Ok(integer_token.into_span(start, end))
     }
 
-    /// Check for and return the type suffix on the integer string if it exists.
-    /// If there is a type suffix, it is also stripped from the string
-    fn check_for_integer_type_suffix(integer_string: &mut String) -> Option<IntegerTypeSuffix> {
+    /// Check for and return the type suffix on the integer string if it exists, along with its
+    /// spelling. If there is a type suffix, it is also stripped from the string.
+    fn check_for_integer_type_suffix(
+        integer_string: &mut String,
+    ) -> Option<(IntegerTypeSuffix, &'static str)> {
         let cases = [
             ("i8", IntegerTypeSuffix::I8),
             ("i16", IntegerTypeSuffix::I16),
@@ -498,7 +520,7 @@ impl<'a> Lexer<'a> {
         for (suffix_string, suffix_value) in cases {
             if integer_string.ends_with(suffix_string) {
                 integer_string.truncate(len - suffix_string.len());
-                return Some(suffix_value);
+                return Some((suffix_value, suffix_string));
             }
         }
 
@@ -1495,6 +1517,47 @@ mod tests {
             let mut lexer = Lexer::new_with_dummy_file(input);
             let got = lexer.next_token().unwrap();
             assert_eq!(got.token(), &expected_token);
+        }
+    }
+
+    #[test]
+    fn test_ambiguous_hex_suffix_boundary() {
+        let valid_cases: Vec<(&str, Token)> = vec![
+            ("0xFF_Field", Token::Int(0xFF_u128.into(), Some(IntegerTypeSuffix::Field))),
+            ("0xFF__Field", Token::Int(0xFF_u128.into(), Some(IntegerTypeSuffix::Field))),
+            ("0x1f_Field", Token::Int(0x1f_u128.into(), Some(IntegerTypeSuffix::Field))),
+            ("0xFFu8", Token::Int(0xFF_u128.into(), Some(IntegerTypeSuffix::U8))),
+            ("0xFF_u8", Token::Int(0xFF_u128.into(), Some(IntegerTypeSuffix::U8))),
+            ("0xFFi32", Token::Int(0xFF_u128.into(), Some(IntegerTypeSuffix::I32))),
+            ("1Field", Token::Int(1_u128.into(), Some(IntegerTypeSuffix::Field))),
+            ("42u32", Token::Int(42_u128.into(), Some(IntegerTypeSuffix::U32))),
+        ];
+
+        for (input, expected_token) in valid_cases {
+            let mut lexer = Lexer::new_with_dummy_file(input);
+            let got = lexer.next_token().unwrap();
+            assert_eq!(got.token(), &expected_token, "expected {input} to lex cleanly");
+        }
+
+        let invalid_cases = [
+            "0xFField",
+            "0xFFField",
+            "0xAField",
+            "0x1F5Field",
+            "0xABCDEField",
+            "0x1fField",
+            "0xField",
+            "0x_Field",
+            "0xFF_F_ield",
+        ];
+
+        for input in invalid_cases {
+            let mut lexer = Lexer::new_with_dummy_file(input);
+            let token = lexer.next_token();
+            assert!(
+                matches!(token, Err(LexerErrorKind::InvalidIntegerLiteral { ref found, .. }) if found == input),
+                "expected {input} to fail with InvalidIntegerLiteral, got {token:?}"
+            );
         }
     }
 
