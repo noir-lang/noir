@@ -1,4 +1,4 @@
-define: &AZ_COMMIT 3614971ee06151494e4265bfb1b4b634fbb2f524
+define: &AZ_COMMIT 10ed5e21d8871df437975aa34424c6ca71a7ec2c
 libraries:
   noir_check_shuffle:
     repo: noir-lang/noir_check_shuffle
