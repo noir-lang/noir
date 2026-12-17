@@ -5,6 +5,7 @@ use acir::circuit::{Opcode as AcirOpcode, opcodes::BlackBoxFuncCall};
 fn format_blackbox_function<F: AcirField>(call: &BlackBoxFuncCall<F>) -> String {
     match call {
         BlackBoxFuncCall::AES128Encrypt { .. } => "aes128_encrypt".to_string(),
+        BlackBoxFuncCall::AES256Encrypt { .. } => "aes256_encrypt".to_string(),
         BlackBoxFuncCall::AND { .. } => "and".to_string(),
         BlackBoxFuncCall::XOR { .. } => "xor".to_string(),
         BlackBoxFuncCall::RANGE { .. } => "range".to_string(),
@@ -24,6 +25,7 @@ fn format_blackbox_function<F: AcirField>(call: &BlackBoxFuncCall<F>) -> String 
 fn format_blackbox_op(call: &BlackBoxOp) -> String {
     match call {
         BlackBoxOp::AES128Encrypt { .. } => "aes128_encrypt".to_string(),
+        BlackBoxOp::AES256Encrypt { .. } => "aes256_encrypt".to_string(),
         BlackBoxOp::Blake2s { .. } => "blake2s".to_string(),
         BlackBoxOp::Blake3 { .. } => "blake3".to_string(),
         BlackBoxOp::EcdsaSecp256k1 { .. } => "ecdsa_secp256k1".to_string(),

@@ -918,6 +918,34 @@ impl<'f> Validator<'f> {
                     "aes128_encrypt input length must match output length"
                 );
             }
+            BlackBoxFunc::AES256Encrypt => {
+                // fn aes256_encrypt_padded_input<let N: u32>(
+                //     input: [u8; N],  // N must be a multiple of 16
+                //     iv: [u8; 16],
+                //     key: [u8; 32],
+                // ) -> [u8; N] {}
+                let (input_type, iv_type, key_type) =
+                    self.assert_three_arguments(arguments, "aes256_encrypt");
+
+                let input_length = assert_u8_array(&input_type, "aes256_encrypt input");
+                assert!(
+                    input_length.is_multiple_of(16),
+                    "aes256_encrypt input length must be a multiple of 16"
+                );
+
+                let iv_length = assert_u8_array(&iv_type, "aes256_encrypt iv");
+                assert_array_length(iv_length, 16, "aes256_encrypt iv");
+
+                let key_length = assert_u8_array(&key_type, "aes256_encrypt key");
+                assert_array_length(key_length, 32, "aes256_encrypt key");
+
+                let result_type = self.assert_one_result(instruction, "aes256_encrypt");
+                let result_length = assert_u8_array(&result_type, "aes256_encrypt output");
+                assert_eq!(
+                    result_length, input_length,
+                    "aes256_encrypt input length must match output length"
+                );
+            }
             BlackBoxFunc::Blake2s | BlackBoxFunc::Blake3 => {
                 // fn blake2s<let N: u32>(input: [u8; N]) -> [u8; 32]
                 // fn __blake3<let N: u32>(input: [u8; N]) -> [u8; 32] {}
