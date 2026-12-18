@@ -232,6 +232,12 @@ impl<F: AcirField> GeneratedAcir<F> {
                 let key = expect_into(key);
                 BlackBoxFuncCall::AES128Encrypt { inputs, iv, key, outputs }
             }
+            BlackBoxFunc::AES256Encrypt => {
+                let [inputs, iv, key] = expect_into(function_inputs);
+                let iv = expect_into(iv);
+                let key = expect_into(key);
+                BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs }
+            }
             BlackBoxFunc::AND => {
                 let [lhs, rhs] = expect_into(function_inputs);
                 let [lhs] = expect_into(lhs);

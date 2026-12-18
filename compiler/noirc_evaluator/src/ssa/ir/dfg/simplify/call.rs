@@ -969,7 +969,7 @@ fn simplify_black_box_func(
         BlackBoxFunc::Sha256Compression => {
             blackbox::simplify_sha256_compression(dfg, arguments, block, call_stack)
         }
-        BlackBoxFunc::AES128Encrypt => SimplifyResult::None,
+        BlackBoxFunc::AES128Encrypt | BlackBoxFunc::AES256Encrypt => SimplifyResult::None,
     }
 }
 

@@ -2,8 +2,8 @@
 use acir::brillig::{BlackBoxOp, HeapArray};
 use acir::{AcirField, BlackBoxFunc};
 use acvm_blackbox_solver::{
-    BlackBoxFunctionSolver, BlackBoxResolutionError, aes128_encrypt, blake2s, blake3,
-    ecdsa_secp256k1_verify, ecdsa_secp256r1_verify, keccakf1600, sha256_compression,
+    BlackBoxFunctionSolver, BlackBoxResolutionError, aes128_encrypt, aes256_encrypt, blake2s,
+    blake3, ecdsa_secp256k1_verify, ecdsa_secp256r1_verify, keccakf1600, sha256_compression,
 };
 use num_bigint::BigUint;
 use num_traits::Zero;
@@ -94,6 +94,24 @@ pub(crate) fn evaluate_black_box<F: AcirField, Solver: BlackBoxFunctionSolver<F>
                     BlackBoxResolutionError::Failed(bb_func, "Invalid key length".to_string())
                 })?;
             let ciphertext = aes128_encrypt(&inputs, iv, key)?;
+
+            write_heap_array(bb_func, memory, outputs, &to_value_vec(&ciphertext))?;
+
+            Ok(())
+        }
+        BlackBoxOp::AES256Encrypt { inputs, iv, key, outputs } => {
+            let bb_func = black_box_function_from_op(op);
+
+            let inputs = to_u8_vec(read_heap_array(memory, inputs));
+
+            let iv: [u8; 16] = to_u8_vec(read_heap_array(memory, iv)).try_into().map_err(|_| {
+                BlackBoxResolutionError::Failed(bb_func, "Invalid iv length".to_string())
+            })?;
+            let key: [u8; 32] =
+                to_u8_vec(read_heap_array(memory, key)).try_into().map_err(|_| {
+                    BlackBoxResolutionError::Failed(bb_func, "Invalid key length".to_string())
+                })?;
+            let ciphertext = aes256_encrypt(&inputs, iv, key)?;
 
             write_heap_array(bb_func, memory, outputs, &to_value_vec(&ciphertext))?;
 
@@ -296,6 +314,7 @@ pub(crate) fn evaluate_black_box<F: AcirField, Solver: BlackBoxFunctionSolver<F>
 fn black_box_function_from_op(op: &BlackBoxOp) -> BlackBoxFunc {
     match op {
         BlackBoxOp::AES128Encrypt { .. } => BlackBoxFunc::AES128Encrypt,
+        BlackBoxOp::AES256Encrypt { .. } => BlackBoxFunc::AES256Encrypt,
         BlackBoxOp::Blake2s { .. } => BlackBoxFunc::Blake2s,
         BlackBoxOp::Blake3 { .. } => BlackBoxFunc::Blake3,
         BlackBoxOp::Keccakf1600 { .. } => BlackBoxFunc::Keccakf1600,

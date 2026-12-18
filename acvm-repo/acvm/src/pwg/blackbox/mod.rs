@@ -6,7 +6,10 @@ use acir::{
 use acvm_blackbox_solver::{blake2s, blake3, keccakf1600};
 use itertools::Itertools;
 
-use self::{aes128::solve_aes128_encryption_opcode, hash::solve_poseidon2_permutation_opcode};
+use self::{
+    aes128::{solve_aes128_encryption_opcode, solve_aes256_encryption_opcode},
+    hash::solve_poseidon2_permutation_opcode,
+};
 
 use super::{OpcodeNotSolvable, OpcodeResolutionError, insert_value};
 use crate::{
@@ -83,6 +86,9 @@ pub(crate) fn solve<F: AcirField>(
     match bb_func {
         BlackBoxFuncCall::AES128Encrypt { inputs, iv, key, outputs } => {
             solve_aes128_encryption_opcode(initial_witness, inputs, iv, key, outputs)
+        }
+        BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs } => {
+            solve_aes256_encryption_opcode(initial_witness, inputs, iv, key, outputs)
         }
         BlackBoxFuncCall::AND { lhs, rhs, num_bits, output } => {
             and(initial_witness, lhs, rhs, *num_bits, output)

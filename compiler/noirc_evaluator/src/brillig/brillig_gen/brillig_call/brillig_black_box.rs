@@ -263,5 +263,30 @@ pub(crate) fn convert_black_box_call<F: AcirField + DebugToString, Registers: Re
                 unreachable!("ICE: AES128Encrypt expects three array arguments, one array result")
             }
         }
+        BlackBoxFunc::AES256Encrypt => {
+            if let (
+                [
+                    BrilligVariable::BrilligArray(inputs),
+                    BrilligVariable::BrilligArray(iv),
+                    BrilligVariable::BrilligArray(key),
+                ],
+                [BrilligVariable::BrilligArray(outputs)],
+            ) = (function_arguments, function_results)
+            {
+                let inputs = brillig_context.codegen_brillig_array_to_heap_array(*inputs);
+                let iv = brillig_context.codegen_brillig_array_to_heap_array(*iv);
+                let key = brillig_context.codegen_brillig_array_to_heap_array(*key);
+                let outputs_array = brillig_context.codegen_brillig_array_to_heap_array(*outputs);
+
+                brillig_context.black_box_op_instruction(BlackBoxOp::AES256Encrypt {
+                    inputs: *inputs,
+                    iv: *iv,
+                    key: *key,
+                    outputs: *outputs_array,
+                });
+            } else {
+                unreachable!("ICE: AES256Encrypt expects three array arguments, one array result")
+            }
+        }
     }
 }

@@ -32,16 +32,16 @@ impl<F: AcirField> AcirContext<F> {
 
         // Separate out any arguments that should be constants
         let constant_inputs = match name {
-            BlackBoxFunc::AES128Encrypt => {
-                let invalid_input = "aes128_encrypt - operation requires a plaintext to encrypt";
-                let input_size: usize = match inputs.first().expect(invalid_input) {
+            BlackBoxFunc::AES128Encrypt | BlackBoxFunc::AES256Encrypt => {
+                let invalid_input = format!("{name} - operation requires a plaintext to encrypt");
+                let input_size: usize = match inputs.first().expect(&invalid_input) {
                     AcirValue::Array(values) => Ok::<usize, RuntimeError>(values.len()),
                     AcirValue::DynamicArray(dyn_array) => {
                         Ok::<usize, RuntimeError>(dyn_array.len.to_usize())
                     }
                     AcirValue::Var(..) => {
                         return Err(RuntimeError::InternalError(InternalError::General {
-                            message: "aes128_encrypt requires an array of inputs".to_string(),
+                            message: format!("{name} requires an array of inputs"),
                             call_stack: self.get_call_stack(),
                         }));
                     }
@@ -126,6 +126,7 @@ impl<F: AcirField> AcirContext<F> {
                 return Ok(is_disabled.then_some(F::zero()));
             }
             BlackBoxFunc::AES128Encrypt
+            | BlackBoxFunc::AES256Encrypt
             | BlackBoxFunc::AND
             | BlackBoxFunc::XOR
             | BlackBoxFunc::RANGE
@@ -164,7 +165,8 @@ impl<F: AcirField> AcirContext<F> {
             | BlackBoxFunc::Blake3
             | BlackBoxFunc::AND
             | BlackBoxFunc::XOR
-            | BlackBoxFunc::AES128Encrypt => {
+            | BlackBoxFunc::AES128Encrypt
+            | BlackBoxFunc::AES256Encrypt => {
                 self.prepare_inputs_for_black_box_func_call(inputs, true)?
             }
             BlackBoxFunc::EcdsaSecp256k1 | BlackBoxFunc::EcdsaSecp256r1 => {

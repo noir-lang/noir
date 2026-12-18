@@ -1,0 +1,9 @@
+---
+source: tooling/nargo_cli/tests/execute.rs
+expression: expanded_code
+---
+fn main(enabled: bool, plaintext: [u8; 20], iv: [u8; 16], key: [u8; 32], ciphertext: pub [u8; 32]) {
+    if enabled {
+        assert(std::aes256::aes256_encrypt(plaintext, iv, key) == ciphertext);
+    }
+}

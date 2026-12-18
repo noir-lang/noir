@@ -103,6 +103,26 @@ pub fn validate_witness<F: AcirField>(
                             }
                         }
                     }
+                    BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs } => {
+                        let ciphertext = blackbox::aes128::execute_aes256_encryption_opcode(
+                            witness_map,
+                            inputs,
+                            iv,
+                            key,
+                        )?;
+                        for (output_witness, value) in outputs.iter().zip_eq(ciphertext) {
+                            let witness_value = witness_value(output_witness, witness_map)?;
+                            let output_value = F::from(u128::from(value));
+                            if witness_value != output_value {
+                                return Err(unsatisfied_constraint(
+                                    opcode_index,
+                                    format!(
+                                        "AES256 opcode violation: expected {output_value} but found {witness_value} for output witness {output_witness}",
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     BlackBoxFuncCall::AND { lhs, rhs, num_bits, output } => {
                         let lhs_value = input_to_value(witness_map, *lhs)?;
                         let rhs_value = input_to_value(witness_map, *rhs)?;

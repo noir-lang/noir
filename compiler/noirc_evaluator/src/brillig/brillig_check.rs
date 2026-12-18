@@ -623,7 +623,8 @@ trait OpcodeAddressVisitor {
 
     fn visit_black_box_op(&mut self, op: &BlackBoxOp, location: OpcodeLocation) {
         match op {
-            BlackBoxOp::AES128Encrypt { inputs, iv, key, outputs } => {
+            BlackBoxOp::AES128Encrypt { inputs, iv, key, outputs }
+            | BlackBoxOp::AES256Encrypt { inputs, iv, key, outputs } => {
                 self.read_heap_array(inputs, location);
                 self.read_heap_array(iv, location);
                 self.read_heap_array(key, location);
@@ -780,6 +781,7 @@ fn is_fallible_black_box_op(op: &BlackBoxOp) -> bool {
 fn black_box_op_to_acir_func(op: &BlackBoxOp) -> Option<BlackBoxFunc> {
     match op {
         BlackBoxOp::AES128Encrypt { .. } => Some(BlackBoxFunc::AES128Encrypt),
+        BlackBoxOp::AES256Encrypt { .. } => Some(BlackBoxFunc::AES256Encrypt),
         BlackBoxOp::Blake2s { .. } => Some(BlackBoxFunc::Blake2s),
         BlackBoxOp::Blake3 { .. } => Some(BlackBoxFunc::Blake3),
         BlackBoxOp::Keccakf1600 { .. } => Some(BlackBoxFunc::Keccakf1600),

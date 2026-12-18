@@ -1740,6 +1740,7 @@ impl<'f> Context<'f> {
             BlackBoxFunc::AND
             | BlackBoxFunc::XOR
             | BlackBoxFunc::AES128Encrypt
+            | BlackBoxFunc::AES256Encrypt
             | BlackBoxFunc::Blake2s
             | BlackBoxFunc::Blake3
             | BlackBoxFunc::Keccakf1600

@@ -3,7 +3,7 @@ use acir::{
     circuit::opcodes::FunctionInput,
     native_types::{Witness, WitnessMap},
 };
-use acvm_blackbox_solver::aes128_encrypt;
+use acvm_blackbox_solver::{aes128_encrypt, aes256_encrypt};
 use itertools::Itertools;
 
 use crate::{OpcodeResolutionError, pwg::insert_value};
@@ -18,8 +18,25 @@ pub(super) fn solve_aes128_encryption_opcode<F: AcirField>(
     outputs: &[Witness],
 ) -> Result<(), OpcodeResolutionError<F>> {
     let ciphertext = execute_aes128_encryption_opcode(initial_witness, inputs, iv, key)?;
+    write_ciphertext(initial_witness, outputs, ciphertext)
+}
 
-    // Write witness assignments
+pub(super) fn solve_aes256_encryption_opcode<F: AcirField>(
+    initial_witness: &mut WitnessMap<F>,
+    inputs: &[FunctionInput<F>],
+    iv: &[FunctionInput<F>; 16],
+    key: &[FunctionInput<F>; 32],
+    outputs: &[Witness],
+) -> Result<(), OpcodeResolutionError<F>> {
+    let ciphertext = execute_aes256_encryption_opcode(initial_witness, inputs, iv, key)?;
+    write_ciphertext(initial_witness, outputs, ciphertext)
+}
+
+fn write_ciphertext<F: AcirField>(
+    initial_witness: &mut WitnessMap<F>,
+    outputs: &[Witness],
+    ciphertext: Vec<u8>,
+) -> Result<(), OpcodeResolutionError<F>> {
     for (output_witness, value) in outputs.iter().zip_eq(ciphertext) {
         insert_value(output_witness, F::from(u128::from(value)), initial_witness)?;
     }
@@ -43,9 +60,25 @@ pub(crate) fn execute_aes128_encryption_opcode<F: AcirField>(
     Ok(ciphertext)
 }
 
+pub(crate) fn execute_aes256_encryption_opcode<F: AcirField>(
+    initial_witness: &WitnessMap<F>,
+    inputs: &[FunctionInput<F>],
+    iv: &[FunctionInput<F>; 16],
+    key: &[FunctionInput<F>; 32],
+) -> Result<Vec<u8>, OpcodeResolutionError<F>> {
+    let scalars = to_u8_vec(initial_witness, inputs)?;
+
+    let iv = to_u8_array(initial_witness, iv)?;
+    let key = to_u8_array(initial_witness, key)?;
+
+    let ciphertext = aes256_encrypt(&scalars, iv, key)?;
+
+    Ok(ciphertext)
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::pwg::blackbox::solve_aes128_encryption_opcode;
+    use crate::pwg::blackbox::{solve_aes128_encryption_opcode, solve_aes256_encryption_opcode};
     use acir::{
         FieldElement,
         circuit::opcodes::FunctionInput,
@@ -199,5 +232,54 @@ mod tests {
         for i in 0..OUTPUT_LENGTH {
             assert_eq!(initial_witness[&Witness(97 + i as u32)], *expected_output[i]);
         }
+    }
+
+    #[test]
+    fn test_aes256() {
+        // NIST SP 800-38A, F.2.5 CBC-AES256.Encrypt
+        // cspell:disable (hex literals below trigger false positives)
+        let key: [u8; 32] = [
+            0x60, 0x3d, 0xeb, 0x10, 0x15, 0xca, 0x71, 0xbe, 0x2b, 0x73, 0xae, 0xf0, 0x85, 0x7d,
+            0x77, 0x81, 0x1f, 0x35, 0x2c, 0x07, 0x3b, 0x61, 0x08, 0xd7, 0x2d, 0x98, 0x10, 0xa3,
+            0x09, 0x14, 0xdf, 0xf4,
+        ];
+        let iv: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let plaintext: [u8; 64] = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a, 0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac,
+            0x45, 0xaf, 0x8e, 0x51, 0x30, 0xc8, 0x1c, 0x46, 0xa3, 0x5c, 0xe4, 0x11, 0xe5, 0xfb,
+            0xc1, 0x19, 0x1a, 0x0a, 0x52, 0xef, 0xf6, 0x9f, 0x24, 0x45, 0xdf, 0x4f, 0x9b, 0x17,
+            0xad, 0x2b, 0x41, 0x7b, 0xe6, 0x6c, 0x37, 0x10,
+        ];
+        let expected_ciphertext: [u8; 64] = [
+            0xf5, 0x8c, 0x4c, 0x04, 0xd6, 0xe5, 0xf1, 0xba, 0x77, 0x9e, 0xab, 0xfb, 0x5f, 0x7b,
+            0xfb, 0xd6, 0x9c, 0xfc, 0x4e, 0x96, 0x7e, 0xdb, 0x80, 0x8d, 0x67, 0x9f, 0x77, 0x7b,
+            0xc6, 0x70, 0x2c, 0x7d, 0x39, 0xf2, 0x33, 0x69, 0xa9, 0xd9, 0xba, 0xcf, 0xa5, 0x30,
+            0xe2, 0x63, 0x04, 0x23, 0x14, 0x61, 0xb2, 0xeb, 0x05, 0xe2, 0xc3, 0x9b, 0xe9, 0xfc,
+            0xda, 0x6c, 0x19, 0x07, 0x8c, 0x6a, 0x9d, 0x1b,
+        ];
+        // cspell:enable
+
+        let bytes = key.iter().chain(&iv).chain(&plaintext);
+        let mut initial_witness = WitnessMap::from(BTreeMap::from_iter(
+            bytes
+                .enumerate()
+                .map(|(i, byte)| (Witness(i as u32), FieldElement::from(u128::from(*byte)))),
+        ));
+        let witnesses = |start: u32| (start..).map(|i| FunctionInput::Witness(Witness(i)));
+        let key: [_; 32] = std::array::from_fn(|i| witnesses(0).nth(i).unwrap());
+        let iv: [_; 16] = std::array::from_fn(|i| witnesses(32).nth(i).unwrap());
+        let inputs: Vec<_> = witnesses(48).take(64).collect();
+        let outputs: Vec<_> = (112..112 + 64).map(Witness).collect();
+
+        solve_aes256_encryption_opcode(&mut initial_witness, &inputs, &iv, &key, &outputs).unwrap();
+
+        let ciphertext: Vec<_> = outputs.iter().map(|w| initial_witness[w]).collect();
+        let expected_ciphertext: Vec<_> =
+            expected_ciphertext.iter().map(|byte| FieldElement::from(u128::from(*byte))).collect();
+        assert_eq!(ciphertext, expected_ciphertext);
     }
 }

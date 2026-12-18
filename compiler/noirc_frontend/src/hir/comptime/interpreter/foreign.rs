@@ -51,7 +51,18 @@ fn call_foreign(
 ) -> IResult<Value> {
     let expected_return_shape = type_shape(&return_type);
     let result = match foreign {
-        Builtin::BlackBox(BlackBoxFunc::AES128Encrypt) => aes128_encrypt(args, location),
+        Builtin::BlackBox(BlackBoxFunc::AES128Encrypt) => aes_encrypt(
+            args,
+            location,
+            BlackBoxFunc::AES128Encrypt,
+            acvm::blackbox_solver::aes128_encrypt,
+        ),
+        Builtin::BlackBox(BlackBoxFunc::AES256Encrypt) => aes_encrypt(
+            args,
+            location,
+            BlackBoxFunc::AES256Encrypt,
+            acvm::blackbox_solver::aes256_encrypt,
+        ),
         Builtin::BlackBox(BlackBoxFunc::Blake2s) => {
             blake_hash(args, location, acvm::blackbox_solver::blake2s)
         }
@@ -91,8 +102,17 @@ fn call_foreign(
     Ok(result)
 }
 
-/// `pub fn aes128_encrypt<let N: u32>(input: [u8; N], iv: [u8; 16], key: [u8; 16]) -> [u8]`
-fn aes128_encrypt(arguments: Vec<(Value, Location)>, location: Location) -> IResult<Value> {
+type AesEncryptFn<const KEY_LEN: usize> =
+    fn(&[u8], [u8; 16], [u8; KEY_LEN]) -> Result<Vec<u8>, BlackBoxResolutionError>;
+
+/// `fn aes128_encrypt_padded_input<let N: u32>(input: [u8; N], iv: [u8; 16], key: [u8; 16]) -> [u8; N]`
+/// `fn aes256_encrypt_padded_input<let N: u32>(input: [u8; N], iv: [u8; 16], key: [u8; 32]) -> [u8; N]`
+fn aes_encrypt<const KEY_LEN: usize>(
+    arguments: Vec<(Value, Location)>,
+    location: Location,
+    func: BlackBoxFunc,
+    encrypt: AesEncryptFn<KEY_LEN>,
+) -> IResult<Value> {
     let [inputs_arg, iv_arg, key_arg] = check_arguments(arguments, location)?;
     let inputs_location = inputs_arg.1;
     let iv_location = iv_arg.1;
@@ -100,41 +120,40 @@ fn aes128_encrypt(arguments: Vec<(Value, Location)>, location: Location) -> IRes
 
     let (inputs, _) = get_array_map(inputs_arg, get_u8)?;
     if !inputs.len().is_multiple_of(16) {
-        return Err(aes128_error(
+        return Err(aes_error(
+            func,
             format!("input length {} is not a multiple of 16", inputs.len()),
             inputs_location,
         ));
     }
 
-    let iv = get_aes128_block(iv_arg, "iv", iv_location)?;
-    let key = get_aes128_block(key_arg, "key", key_location)?;
+    let iv = get_aes_bytes(func, iv_arg, "iv", iv_location)?;
+    let key = get_aes_bytes(func, key_arg, "key", key_location)?;
 
-    let output = acvm::blackbox_solver::aes128_encrypt(&inputs, iv, key)
+    let output = encrypt(&inputs, iv, key)
         .map_err(|e| InterpreterError::BlackBoxError(e, inputs_location))?;
 
     Ok(to_byte_array(&output))
 }
 
-/// Reads an AES128 `iv` or `key` argument as a `[u8; 16]`, reporting an AES-tagged
+/// Reads an AES `iv` or `key` argument as a `[u8; N]`, reporting an AES-tagged
 /// diagnostic at the argument location if its length is wrong. This mirrors the
 /// per-argument validation done by the Brillig VM's blackbox handler.
-fn get_aes128_block(
+fn get_aes_bytes<const N: usize>(
+    func: BlackBoxFunc,
     argument: (Value, Location),
     name: &str,
     location: Location,
-) -> IResult<[u8; 16]> {
+) -> IResult<[u8; N]> {
     let (values, _) = get_array_map(argument, get_u8)?;
     let len = values.len();
-    values
-        .try_into()
-        .map_err(|_| aes128_error(format!("Invalid {name} length {len}, expected 16"), location))
+    values.try_into().map_err(|_| {
+        aes_error(func, format!("Invalid {name} length {len}, expected {N}"), location)
+    })
 }
 
-fn aes128_error(reason: String, location: Location) -> InterpreterError {
-    InterpreterError::BlackBoxError(
-        BlackBoxResolutionError::Failed(BlackBoxFunc::AES128Encrypt, reason),
-        location,
-    )
+fn aes_error(func: BlackBoxFunc, reason: String, location: Location) -> InterpreterError {
+    InterpreterError::BlackBoxError(BlackBoxResolutionError::Failed(func, reason), location)
 }
 
 /// Run one of the Blake hash functions.

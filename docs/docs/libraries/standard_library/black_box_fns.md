@@ -13,6 +13,7 @@ The ACVM spec defines a set of blackbox functions which backends will be expecte
 Here is a list of the current black box functions:
 
 - [AES128](./cryptographic_primitives/ciphers.mdx#aes128)
+- [AES256](./cryptographic_primitives/ciphers.mdx#aes256)
 - [SHA256 compression](./cryptographic_primitives/hashes.mdx#sha256-compression)
 - [Blake2s](./cryptographic_primitives/hashes.mdx#blake2s)
 - [Blake3](./cryptographic_primitives/hashes.mdx#blake3)

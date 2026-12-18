@@ -131,6 +131,17 @@ impl<W: Write> Interpreter<'_, W> {
                         .map_err(Self::convert_error)?;
                     Ok(vec![unsigned_array(result, 8)?])
                 }
+                BlackBoxFunc::AES256Encrypt => {
+                    check_argument_count(args, 3, intrinsic)?;
+                    let inputs = self.lookup_bytes(args[0], "call AES256Encrypt BlackBox")?;
+                    let iv =
+                        fixed_size(self.lookup_bytes(args[1], "call AES256Encrypt BlackBox")?)?;
+                    let key =
+                        fixed_size(self.lookup_bytes(args[2], "call AES256Encrypt BlackBox")?)?;
+                    let result = acvm::blackbox_solver::aes256_encrypt(&inputs, iv, key)
+                        .map_err(Self::convert_error)?;
+                    Ok(vec![unsigned_array(result, 8)?])
+                }
                 BlackBoxFunc::AND => {
                     Err(InterpreterError::Internal(InternalError::UnexpectedInstruction {
                         reason: "AND instruction should have already been evaluated",

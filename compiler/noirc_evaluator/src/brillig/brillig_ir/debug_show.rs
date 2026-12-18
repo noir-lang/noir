@@ -103,6 +103,13 @@ impl DebugToString for BlackBoxOp {
                 key.debug_to_string(),
                 outputs.debug_to_string()
             ),
+            BlackBoxOp::AES256Encrypt { inputs, iv, key, outputs } => format!(
+                "AES256 ENCRYPT {} {} {}  -> {}",
+                inputs.debug_to_string(),
+                iv.debug_to_string(),
+                key.debug_to_string(),
+                outputs.debug_to_string()
+            ),
             BlackBoxOp::Keccakf1600 { input, output } => {
                 format!("KECCAKF1600 {} -> {}", input.debug_to_string(), output.debug_to_string())
             }
