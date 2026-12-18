@@ -1,0 +1,7 @@
+---
+source: tooling/nargo_cli/tests/execute.rs
+expression: expanded_code
+---
+fn main(plaintext: [u8; 64], iv: [u8; 16], key: [u8; 32], ciphertext: pub [u8; 80]) {
+    assert(std::aes256::aes256_encrypt(plaintext, iv, key) == ciphertext);
+}
