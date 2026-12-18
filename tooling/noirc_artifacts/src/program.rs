@@ -48,6 +48,12 @@ pub struct ProgramArtifact {
 
     /// Map of file Id to the source code so locations in debug info can be mapped to source code they point to.
     pub file_map: BTreeMap<FileId, DebugFile>,
+
+    /// Warnings and bugs reported by the SSA checks when this program was compiled.
+    ///
+    /// They are reported again when the artifact is reused instead of compiling the program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<SsaReport>,
 }
 
 impl From<CompiledProgram> for ProgramArtifact {
@@ -60,6 +66,7 @@ impl From<CompiledProgram> for ProgramArtifact {
             bytecode: compiled_program.program,
             debug_symbols: ProgramDebugInfo { debug_infos: compiled_program.debug },
             file_map: compiled_program.file_map,
+            warnings: compiled_program.warnings,
         }
     }
 }
@@ -73,7 +80,7 @@ impl From<ProgramArtifact> for CompiledProgram {
             program: program.bytecode,
             debug: program.debug_symbols.debug_infos,
             file_map: program.file_map,
-            warnings: vec![],
+            warnings: program.warnings,
         }
     }
 }

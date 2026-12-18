@@ -195,6 +195,7 @@ mod tests {
             },
             debug_symbols: ProgramDebugInfo { debug_infos: vec![DebugInfo::default()] },
             file_map: BTreeMap::default(),
+            warnings: Vec::new(),
         };
 
         // Write the artifact to a file
