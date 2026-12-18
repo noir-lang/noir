@@ -92,8 +92,10 @@ mod tests {
         ARTIFACT_VERSION,
         contract::{ContractArtifact, ContractOutputsArtifact},
         debug::ProgramDebugInfo,
-        program::ProgramArtifact,
+        program::{CompiledProgram, ProgramArtifact},
+        ssa::{InternalBug, SsaReport},
     };
+    use noirc_errors::call_stack::CallStack;
 
     fn program_artifact() -> ProgramArtifact {
         ProgramArtifact {
@@ -104,6 +106,7 @@ mod tests {
             bytecode: Program::<FieldElement>::default(),
             debug_symbols: ProgramDebugInfo::default(),
             file_map: BTreeMap::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -149,5 +152,34 @@ mod tests {
 
         let error = serde_json::from_value::<ProgramArtifact>(artifact).unwrap_err();
         assert!(error.to_string().contains("unsupported artifact schema version"));
+    }
+
+    #[test]
+    fn program_warnings_survive_an_artifact_round_trip() {
+        let mut artifact = program_artifact();
+        artifact.warnings = vec![SsaReport::Bug(InternalBug::UncheckedBrilligCall {
+            call_stack: CallStack::empty(),
+        })];
+
+        let json = serde_json::to_value(artifact).unwrap();
+        let artifact: ProgramArtifact = serde_json::from_value(json).unwrap();
+        let program = CompiledProgram::from(artifact);
+
+        assert!(matches!(
+            program.warnings.as_slice(),
+            [SsaReport::Bug(InternalBug::UncheckedBrilligCall { .. })]
+        ));
+    }
+
+    #[test]
+    fn program_artifacts_without_warnings_omit_the_field() {
+        let mut program = serde_json::to_value(program_artifact()).unwrap();
+        let program = program.as_object_mut().unwrap();
+        assert!(!program.contains_key("warnings"));
+
+        // Artifacts written before warnings were stored still load, with no warnings.
+        program.remove("warnings");
+        let program: ProgramArtifact = serde_json::from_value(program.clone().into()).unwrap();
+        assert!(program.warnings.is_empty());
     }
 }

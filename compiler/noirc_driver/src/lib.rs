@@ -353,6 +353,20 @@ impl CompileOptions {
 
     /// Whether a program must be compiled again under these options even when it is monomorphized
     /// to the same program as a cached artifact.
+    /// The options that decide which SSA soundness checks run and what they report.
+    ///
+    /// They change the warnings reported for a program without changing the monomorphized
+    /// program, so they are part of the fingerprint that decides whether a cached artifact can be
+    /// reused.
+    fn soundness_check_options(&self) -> (bool, bool, u32, u32) {
+        (
+            self.skip_underconstrained_check,
+            self.skip_brillig_constraints_check,
+            self.brillig_constraints_check_max_array_output_length,
+            self.brillig_constraints_check_max_ancestor_distance,
+        )
+    }
+
     fn bypasses_cached_artifact(&self) -> bool {
         // A cached artifact has no compilation steps or ACIR to print.
         self.prints_compilation_steps()
@@ -1024,7 +1038,8 @@ pub fn compile_no_check(
 /// freed once this has been built.
 struct MonomorphizedProgram {
     program: noirc_frontend::monomorphization::ast::Program,
-    /// Fingerprint of `program`, stored as [`CompiledProgram::hash`].
+    /// Fingerprint of `program` and the soundness check options, stored as
+    /// [`CompiledProgram::hash`].
     hash: u64,
     abi_parameters: Vec<AbiParameter>,
     abi_return_type: Option<AbiType>,
@@ -1059,7 +1074,9 @@ fn monomorphize_program(
     }
 
     // Hash the AST program, which is going to be used to fingerprint the compilation artifact.
-    let hash = rustc_hash::FxBuildHasher.hash_one(&program);
+    // The soundness check options are hashed with it: they decide which warnings the artifact
+    // carries, so an artifact compiled with other checks must not be reused.
+    let hash = rustc_hash::FxBuildHasher.hash_one((&program, options.soundness_check_options()));
 
     let (abi_parameters, abi_return_type) = abi_gen::compute_function_abi(context, &main_function);
     let main_location = abi_gen::get_main_function_location(context);
