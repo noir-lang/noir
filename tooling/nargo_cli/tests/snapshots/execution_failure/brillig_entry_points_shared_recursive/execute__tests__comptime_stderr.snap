@@ -10,9 +10,9 @@ warning: function `baz` cannot return without recursing
    │
 
 error: Comptime Stack Overflow
-   ┌─ std/lib.nr:54:9
+   ┌─ std/lib.nr:55:9
    │
-54 │         print_unconstrained(true, input);
+55 │         print_unconstrained(true, input);
    │         -------------------------------- Exceeded the recursion limit
    │
    = Call stack:

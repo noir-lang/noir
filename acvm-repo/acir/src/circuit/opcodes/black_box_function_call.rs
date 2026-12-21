@@ -390,6 +390,23 @@ pub enum BlackBoxFuncCall<F> {
         #[tag(2)]
         outputs: Box<[Witness; 8]>,
     },
+    /// Ciphers (encrypts) the provided plaintext using AES256 in CBC mode.
+    /// The input is not padded: callers pad it to a multiple of 16 bytes.
+    /// - inputs: byte array `[u8; N]`, with `N` a multiple of 16
+    /// - iv: initialization vector `[u8; 16]`
+    /// - key: user key `[u8; 32]`
+    /// - outputs: byte vector `[u8]` of length `N`
+    #[tag(14)]
+    AES256Encrypt {
+        #[tag(0)]
+        inputs: Vec<FunctionInput<F>>,
+        #[tag(1)]
+        iv: Box<[FunctionInput<F>; 16]>,
+        #[tag(2)]
+        key: Box<[FunctionInput<F>; 32]>,
+        #[tag(3)]
+        outputs: Vec<Witness>,
+    },
 }
 
 impl<F> BlackBoxFuncCall<F> {
@@ -409,6 +426,7 @@ impl<F> BlackBoxFuncCall<F> {
             BlackBoxFuncCall::RecursiveAggregation { .. } => BlackBoxFunc::RecursiveAggregation,
             BlackBoxFuncCall::Poseidon2Permutation { .. } => BlackBoxFunc::Poseidon2Permutation,
             BlackBoxFuncCall::Sha256Compression { .. } => BlackBoxFunc::Sha256Compression,
+            BlackBoxFuncCall::AES256Encrypt { .. } => BlackBoxFunc::AES256Encrypt,
         }
     }
 
@@ -435,6 +453,7 @@ impl<F> BlackBoxFuncCall<F> {
             BlackBoxFuncCall::Sha256Compression { outputs, .. } => outputs.to_vec(),
 
             BlackBoxFuncCall::AES128Encrypt { outputs, .. }
+            | BlackBoxFuncCall::AES256Encrypt { outputs, .. }
             | BlackBoxFuncCall::Poseidon2Permutation { outputs, .. } => outputs.clone(),
 
             BlackBoxFuncCall::AND { output, .. }
@@ -461,6 +480,9 @@ impl<F: Copy + AcirField> BlackBoxFuncCall<F> {
 
             BlackBoxFuncCall::Keccakf1600 { inputs, outputs: _ } => inputs.to_vec(),
             BlackBoxFuncCall::AES128Encrypt { inputs, iv, key, outputs: _ } => {
+                [inputs, iv.as_slice(), key.as_slice()].concat()
+            }
+            BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs: _ } => {
                 [inputs, iv.as_slice(), key.as_slice()].concat()
             }
             BlackBoxFuncCall::Sha256Compression { inputs, hash_values, outputs: _ } => {
@@ -532,6 +554,7 @@ impl<F: Copy + AcirField> BlackBoxFuncCall<F> {
     pub fn get_predicate(&self) -> Option<Witness> {
         let predicate = match self {
             BlackBoxFuncCall::AES128Encrypt { .. }
+            | BlackBoxFuncCall::AES256Encrypt { .. }
             | BlackBoxFuncCall::AND { .. }
             | BlackBoxFuncCall::XOR { .. }
             | BlackBoxFuncCall::RANGE { .. }
@@ -557,6 +580,13 @@ impl<F: std::fmt::Display + Copy> std::fmt::Display for BlackBoxFuncCall<F> {
 
         match self {
             BlackBoxFuncCall::AES128Encrypt { inputs, iv, key, outputs } => {
+                let inputs = slice_to_string(inputs);
+                let iv = slice_to_string(&iv.to_vec());
+                let key = slice_to_string(&key.to_vec());
+                let outputs = slice_to_string(outputs);
+                write!(f, "inputs: {inputs}, iv: {iv}, key: {key}, outputs: {outputs}")?;
+            }
+            BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs } => {
                 let inputs = slice_to_string(inputs);
                 let iv = slice_to_string(&iv.to_vec());
                 let key = slice_to_string(&key.to_vec());
@@ -764,6 +794,21 @@ mod arb {
                         outputs: outputs.to_vec(),
                     });
 
+            let case_aes256_encrypt = (
+                input_arr_16.clone(),
+                input_arr_16.clone(),
+                input_arr_32.clone(),
+                any::<Box<[Witness; 16]>>(),
+            )
+                .prop_map(|(inputs, iv, key, outputs)| {
+                    BlackBoxFuncCall::AES256Encrypt {
+                        inputs: inputs.to_vec(),
+                        iv,
+                        key,
+                        outputs: outputs.to_vec(),
+                    }
+                });
+
             let case_and = (input_arr_3.clone(), input_arr_8.clone(), witness.clone()).prop_map(
                 |(lhs, rhs, output)| BlackBoxFuncCall::AND {
                     lhs: lhs[0],
@@ -918,6 +963,7 @@ mod arb {
                 case_recursive_aggregation,
                 case_poseidon2_permutation,
                 case_sha256_compression,
+                case_aes256_encrypt,
             ]
             .boxed()
         }

@@ -428,6 +428,12 @@ where
                 self.fold_inputs(key.as_slice());
                 self.fold_many(outputs.iter());
             }
+            BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs } => {
+                self.fold_inputs(inputs.as_slice());
+                self.fold_inputs(iv.as_slice());
+                self.fold_inputs(key.as_slice());
+                self.fold_many(outputs.iter());
+            }
             BlackBoxFuncCall::AND { lhs, rhs, output, .. } => {
                 self.fold_input(lhs);
                 self.fold_input(rhs);

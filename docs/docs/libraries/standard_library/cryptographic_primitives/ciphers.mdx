@@ -3,7 +3,7 @@ title: Ciphers
 description:
   Learn about the implemented ciphers ready to use for any Noir project
 keywords:
-  [ciphers, Noir project, aes128, encrypt]
+  [ciphers, Noir project, aes128, aes256, encrypt]
 ---
 
 import BlackBoxInfo from '@site/src/components/Notes/_blackbox';
@@ -20,6 +20,21 @@ fn main() {
     let iv: [u8; 16] = [0; 16]; // Initialization vector
     let key: [u8; 16] = [0; 16]; // AES key
     let ciphertext = std::aes128::aes128_encrypt(input, iv, key); // In this case, the output length will be 16 bytes.
+}
+```
+
+## aes256
+
+Given a plaintext as an array of bytes, returns the corresponding aes256 ciphertext (CBC mode). Input padding is automatically performed using PKCS#7, so that the output length is `input.len() + (16 - input.len() % 16)`.
+
+#include_code aes256 noir_stdlib/src/aes256.nr rust
+
+```rust
+fn main() {
+    let input: [u8; 4] = [0, 12, 3, 15]; // Random bytes, will be padded to 16 bytes.
+    let iv: [u8; 16] = [0; 16]; // Initialization vector
+    let key: [u8; 32] = [0; 32]; // AES key
+    let ciphertext = std::aes256::aes256_encrypt(input, iv, key); // In this case, the output length will be 16 bytes.
 }
 ```
 

@@ -25,6 +25,23 @@ fn test_aes128_encrypt() {
 }
 
 #[test]
+fn test_aes256_encrypt() {
+    let ciphertext = comptime {
+        let plaintext: [u8; 5] = [1, 2, 3, 4, 5];
+        let iv: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let key: [u8; 32] = [
+            10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+            32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+        ];
+        std::aes256::aes256_encrypt(plaintext, iv, key)
+    };
+    assert_eq(
+        ciphertext,
+        [6, 234, 136, 193, 122, 38, 119, 170, 68, 237, 115, 212, 122, 250, 227, 83],
+    );
+}
+
+#[test]
 fn test_blake2s() {
     let hash = comptime {
         let input = [104, 101, 108, 108, 111];

@@ -991,6 +991,7 @@ fn assert_no_black_box_calls_with_zero_predicate(acir: &GeneratedAcir<FieldEleme
             | BlackBoxFuncCall::EmbeddedCurveAdd { predicate, .. }
             | BlackBoxFuncCall::RecursiveAggregation { predicate, .. } => predicate,
             BlackBoxFuncCall::AES128Encrypt { .. }
+            | BlackBoxFuncCall::AES256Encrypt { .. }
             | BlackBoxFuncCall::AND { .. }
             | BlackBoxFuncCall::XOR { .. }
             | BlackBoxFuncCall::RANGE { .. }

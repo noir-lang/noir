@@ -1,0 +1,4 @@
+inputs = "hello world!"
+iv = "fedcba9876543210"
+key = "0123456789abcdefghijklmnopqrstuv"
+output = "52BCC93200A80514F9F3122CAD243F84"

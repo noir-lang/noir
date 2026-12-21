@@ -1,5 +1,6 @@
 pub mod hash;
 pub mod aes128;
+pub mod aes256;
 pub mod array;
 pub mod vector;
 pub mod ecdsa_secp256k1;
