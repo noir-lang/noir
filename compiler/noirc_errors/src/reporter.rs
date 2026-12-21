@@ -348,16 +348,16 @@ pub fn line_and_column_from_span(source: &str, span: &Span) -> (u32, u32) {
     let mut line = 1;
     let mut column = 0;
 
-    for (i, char) in source.chars().enumerate() {
+    for (byte_index, ch) in source.char_indices() {
         column += 1;
 
-        if char == '\n' {
-            line += 1;
-            column = 0;
+        if span.start() <= byte_index as u32 {
+            break;
         }
 
-        if span.start() <= i as u32 {
-            break;
+        if ch == '\n' {
+            line += 1;
+            column = 0;
         }
     }
 
@@ -474,5 +474,25 @@ mod tests {
             find_repeating_sequences(&[1, 2, 3, 2, 3, 4]),
             vec![(vec![1], 1), (vec![2, 3], 2), (vec![4], 1)]
         );
+    }
+
+    #[test]
+    fn test_line_and_column_from_span_utf8_and_newline() {
+        let src_multiline = "// café\nassert(false);";
+        let start_multiline = src_multiline.find("assert").unwrap() as u32;
+        assert_eq!(
+            line_and_column_from_span(src_multiline, &Span::from(start_multiline..start_multiline + 6)),
+            (2, 1)
+        );
+
+        let src_same_line = "let x = \"éé\"; let y = 1;";
+        let start_same_line = src_same_line.find("let y").unwrap() as u32;
+        assert_eq!(
+            line_and_column_from_span(src_same_line, &Span::from(start_same_line..start_same_line + 5)),
+            (1, 15)
+        );
+
+        let src_newline = "abc\ndef";
+        assert_eq!(line_and_column_from_span(src_newline, &Span::from(3..4)), (1, 4));
     }
 }
