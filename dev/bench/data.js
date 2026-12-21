@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797881662922,
+  "lastUpdate": 1797881676111,
   "repoUrl": "https://github.com/noir-lang/noir",
   "entries": {
     "Compilation Memory": [
@@ -5878,120 +5878,6 @@ window.BENCHMARK_DATA = {
       {
         "commit": {
           "author": {
-            "email": "49558828+AztecBot@users.noreply.github.com",
-            "name": "Aztec Bot",
-            "username": "AztecBot"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "b2b1655c4415522fb4853e3f793d4ee6b47d15bd",
-          "message": "chore(bench): add fp12_tower_hints benchmark for the missing Brillig constraints check (#14203)",
-          "timestamp": "2026-11-20T13:42:31Z",
-          "tree_id": "1282bd701ca71967f40ab10553830de45a3518c1",
-          "url": "https://github.com/noir-lang/noir/commit/b2b1655c4415522fb4853e3f793d4ee6b47d15bd"
-        },
-        "date": 1795187052777,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "fp12-tower",
-            "value": 9.117,
-            "unit": "s"
-          },
-          {
-            "name": "fp12-tower-hints",
-            "value": 12.133,
-            "unit": "s"
-          },
-          {
-            "name": "private-kernel-inner",
-            "value": 2.816,
-            "unit": "s"
-          },
-          {
-            "name": "private-kernel-reset-tail",
-            "value": 9.53,
-            "unit": "s"
-          },
-          {
-            "name": "private-kernel-reset",
-            "value": 6.794,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-block-root-no-txs",
-            "value": 3.22,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-block-root-single-tx",
-            "value": 3.21,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-block-root",
-            "value": 3.34,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-checkpoint-merge",
-            "value": 2.96,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-checkpoint-root-single-block",
-            "value": 256,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-checkpoint-root",
-            "value": 254,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-root",
-            "value": 2.906,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-tx-base-private",
-            "value": 17.02,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-tx-base-public",
-            "value": 17.7,
-            "unit": "s"
-          },
-          {
-            "name": "rollup-tx-merge",
-            "value": 2.952,
-            "unit": "s"
-          },
-          {
-            "name": "semaphore-depth-10",
-            "value": 0.773,
-            "unit": "s"
-          },
-          {
-            "name": "sha512-100-bytes",
-            "value": 1.428,
-            "unit": "s"
-          },
-          {
-            "name": "token-contract",
-            "value": 43.1,
-            "unit": "s"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
             "email": "49699333+dependabot[bot]@users.noreply.github.com",
             "name": "dependabot[bot]",
             "username": "dependabot[bot]"
@@ -11656,6 +11542,125 @@ window.BENCHMARK_DATA = {
           {
             "name": "token-contract",
             "value": 9.17,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "163862677+noirwhal@users.noreply.github.com",
+            "name": "noirwhal",
+            "username": "noirwhal"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c6a4fedf2c61d6384a3505cfc5cff5aaafa15dfa",
+          "message": "chore: Release Noir(1.1.0) (#14130)\n\nCo-authored-by: noirwhal <tomfrench@aztecprotocol.com>",
+          "timestamp": "2026-12-21T18:41:33Z",
+          "tree_id": "11c2e4a8391325160aaf6538c3759b99563e4f7c",
+          "url": "https://github.com/noir-lang/noir/commit/c6a4fedf2c61d6384a3505cfc5cff5aaafa15dfa"
+        },
+        "date": 1797881632883,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "brillig-large-array-input",
+            "value": 0.379,
+            "unit": "s"
+          },
+          {
+            "name": "fp12-tower",
+            "value": 2.143,
+            "unit": "s"
+          },
+          {
+            "name": "fp12-tower-hints",
+            "value": 1.99,
+            "unit": "s"
+          },
+          {
+            "name": "private-kernel-inner",
+            "value": 1.842,
+            "unit": "s"
+          },
+          {
+            "name": "private-kernel-reset-tail",
+            "value": 6.29,
+            "unit": "s"
+          },
+          {
+            "name": "private-kernel-reset",
+            "value": 4.346,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-block-root-no-txs",
+            "value": 2.216,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-block-root-single-tx",
+            "value": 2.22,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-block-root",
+            "value": 2.27,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-checkpoint-merge",
+            "value": 1.932,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-checkpoint-root-single-block",
+            "value": 124,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-checkpoint-root",
+            "value": 123,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-root",
+            "value": 1.972,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-tx-base-private",
+            "value": 11.14,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-tx-base-public",
+            "value": 10.5,
+            "unit": "s"
+          },
+          {
+            "name": "rollup-tx-merge",
+            "value": 1.912,
+            "unit": "s"
+          },
+          {
+            "name": "semaphore-depth-10",
+            "value": 0.432,
+            "unit": "s"
+          },
+          {
+            "name": "sha512-100-bytes",
+            "value": 0.86,
+            "unit": "s"
+          },
+          {
+            "name": "token-contract",
+            "value": 9.74,
             "unit": "s"
           }
         ]
