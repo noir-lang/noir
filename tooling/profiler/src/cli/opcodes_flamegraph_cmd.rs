@@ -58,7 +58,7 @@ fn run_with_generator<Generator: FlamegraphGenerator>(
             circuit.function_name.clone()
         };
 
-        println!("Opcode count for {}: {}", function_name, circuit.opcodes.len());
+        tracing::info!("Opcode count for {}: {}", function_name, circuit.opcodes.len());
 
         let samples = circuit
             .opcodes
@@ -99,7 +99,11 @@ fn run_with_generator<Generator: FlamegraphGenerator>(
         let function_name =
             format!("{}_{}", brillig_bytecode.function_name.as_str(), brillig_fn_index);
 
-        println!("Opcode count for {}_brillig: {}", function_name, brillig_bytecode.bytecode.len());
+        tracing::info!(
+            "Opcode count for {}_brillig: {}",
+            function_name,
+            brillig_bytecode.bytecode.len()
+        );
 
         let samples = brillig_bytecode
             .bytecode
