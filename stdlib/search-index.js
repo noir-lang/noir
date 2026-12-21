@@ -93,6 +93,8 @@ window.searchIndex = [
   {"name":"add_abi","path":"std::TypeDefinition","kind":"method","url":"std/primitive.TypeDefinition.html#add_abi","desc":"Adds an `#[abi(abi_argument)]` attribute to this type."},
   {"name":"aes128","path":"std","kind":"module","url":"std/aes128/index.html","desc":""},
   {"name":"aes128_encrypt","path":"std::aes128","kind":"fn","url":"std/aes128/fn.aes128_encrypt.html","desc":"Given a plaintext as an array of bytes, returns the corresponding aes128 ciphertext (CBC mode). Input padding is performed using PKCS#7, so that the output length is `input.len() + (16 - input.len() % 16)`."},
+  {"name":"aes256","path":"std","kind":"module","url":"std/aes256/index.html","desc":""},
+  {"name":"aes256_encrypt","path":"std::aes256","kind":"fn","url":"std/aes256/fn.aes256_encrypt.html","desc":"Given a plaintext as an array of bytes, returns the corresponding aes256 ciphertext (CBC mode). Input padding is performed using PKCS#7, so that the output length is `input.len() + (16 - input.len() % 16)`."},
   {"name":"all","path":"std::array","kind":"method","url":"std/primitive.array.html#all","desc":"Returns true if all the elements in this array satisfy the given predicate."},
   {"name":"all","path":"std::vector","kind":"method","url":"std/primitive.vector.html#all","desc":"Returns true if all elements in the vector satisfy the predicate"},
   {"name":"alternative","path":"std::meta::expr::IfExpression","kind":"method","url":"std/meta/expr/struct.IfExpression.html#alternative","desc":"The optional branch evaluated when the condition is false."},
