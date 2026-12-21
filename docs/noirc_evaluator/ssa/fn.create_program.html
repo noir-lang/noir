@@ -4,7 +4,7 @@
     files: <a class="enum" href="https://doc.rust-lang.org/1.100.0/core/option/enum.Option.html" title="enum core::option::Option">Option</a>&lt;&amp;FileManager&gt;,
 ) -&gt; <a class="enum" href="https://doc.rust-lang.org/1.100.0/core/result/enum.Result.html" title="enum core::result::Result">Result</a>&lt;<a class="struct" href="struct.SsaProgramArtifact.html" title="struct noirc_evaluator::ssa::SsaProgramArtifact">SsaProgramArtifact</a>, <a class="enum" href="../errors/enum.RuntimeError.html" title="enum noirc_evaluator::errors::RuntimeError">RuntimeError</a>&gt;</code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Compiles the [<code>Program</code>] into [<code>ACIR</code>][acvm::acir::circuit::Program].</p>
 <p>The output ACIR has already been optimized and transformed for the proving backend (the
-width-bounding CSAT pass and intermediate-variable elimination, via [<code>acvm::compiler::optimize</code>]
+width-bounding CSAT pass and intermediate-variable elimination, via <a href="../../acvm/compiler/optimizers/fn.optimize.html" title="fn acvm::compiler::optimizers::optimize"><code>acvm::compiler::optimize</code></a>
 during artifact combination, using the assembled program’s Brillig side-effect information), so it
 is ready for proof generation with no further optimization pass required.</p>
 </div></details></section></div></main></body></html>
