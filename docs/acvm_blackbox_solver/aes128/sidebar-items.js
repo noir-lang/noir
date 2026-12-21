@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["aes128_encrypt"],"type":["Aes128CbcEnc"]};
+window.SIDEBAR_ITEMS = {"fn":["aes128_encrypt","aes256_encrypt","cbc_encrypt"],"type":["Aes128CbcEnc","Aes256CbcEnc"]};
