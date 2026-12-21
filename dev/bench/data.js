@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797876858865,
+  "lastUpdate": 1797879049312,
   "repoUrl": "https://github.com/noir-lang/noir",
   "entries": {
     "Compilation Memory": [
@@ -26001,48 +26001,6 @@ window.BENCHMARK_DATA = {
       {
         "commit": {
           "author": {
-            "email": "49558828+AztecBot@users.noreply.github.com",
-            "name": "Aztec Bot",
-            "username": "AztecBot"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": false,
-          "id": "b2b1655c4415522fb4853e3f793d4ee6b47d15bd",
-          "message": "chore(bench): add fp12_tower_hints benchmark for the missing Brillig constraints check (#14203)",
-          "timestamp": "2026-11-20T13:42:31Z",
-          "tree_id": "1282bd701ca71967f40ab10553830de45a3518c1",
-          "url": "https://github.com/noir-lang/noir/commit/b2b1655c4415522fb4853e3f793d4ee6b47d15bd"
-        },
-        "date": 1795183883614,
-        "tool": "cargo",
-        "benches": [
-          {
-            "name": "purely_sequential_opcodes",
-            "value": 165949,
-            "range": "± 566",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_opcodes",
-            "value": 140181,
-            "range": "± 348",
-            "unit": "ns/iter"
-          },
-          {
-            "name": "perfectly_parallel_batch_inversion_opcodes",
-            "value": 2209064,
-            "range": "± 7540",
-            "unit": "ns/iter"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
             "email": "49699333+dependabot[bot]@users.noreply.github.com",
             "name": "dependabot[bot]",
             "username": "dependabot[bot]"
@@ -28094,6 +28052,48 @@ window.BENCHMARK_DATA = {
             "name": "perfectly_parallel_batch_inversion_opcodes",
             "value": 1992185,
             "range": "± 770",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "163862677+noirwhal@users.noreply.github.com",
+            "name": "noirwhal",
+            "username": "noirwhal"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c6a4fedf2c61d6384a3505cfc5cff5aaafa15dfa",
+          "message": "chore: Release Noir(1.1.0) (#14130)\n\nCo-authored-by: noirwhal <tomfrench@aztecprotocol.com>",
+          "timestamp": "2026-12-21T18:41:33Z",
+          "tree_id": "11c2e4a8391325160aaf6538c3759b99563e4f7c",
+          "url": "https://github.com/noir-lang/noir/commit/c6a4fedf2c61d6384a3505cfc5cff5aaafa15dfa"
+        },
+        "date": 1797879043790,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "purely_sequential_opcodes",
+            "value": 150905,
+            "range": "± 1939",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_opcodes",
+            "value": 125601,
+            "range": "± 915",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "perfectly_parallel_batch_inversion_opcodes",
+            "value": 2110983,
+            "range": "± 7302",
             "unit": "ns/iter"
           }
         ]
