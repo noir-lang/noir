@@ -28,6 +28,12 @@ excluded_dirs=(
     "fold_unreachable_call"
     "regression_7143"
     "regression_7612"
+    # The pinned `bb` does not yet support the AES256Encrypt black box function.
+    "aes128_and_aes256"
+    "aes256_constant_key"
+    "aes256_encrypt"
+    "aes256_in_inactive_branch"
+    "aes256_multiple_blocks"
 )
 
 current_dir=$(pwd)
