@@ -789,6 +789,50 @@ fn error_on_empty_composite_array_param_and_out_of_bounds_index() {
 }
 
 #[test]
+fn error_on_invalid_types_in_export_function() {
+    let src = r#"
+    #[export]
+    pub fn exp_mut(x: &mut Field) -> Field {
+                      ^^^^^^^^^^ Invalid type found in the entry point to a program
+                      ~~~~~~~~~~ Reference is not a valid entry point type. Found: &mut Field
+        *x += 1;
+        *x
+    }
+
+    #[export]
+    pub fn exp_fn(f: fn(Field) -> Field, x: Field) -> Field {
+                     ^^^^^^^^^^^^^^^^^^ Invalid type found in the entry point to a program
+                     ~~~~~~~~~~~~~~~~~~ Invalid entry point type: fn(Field) -> Field
+        f(x)
+    }
+
+    #[export]
+    pub fn exp_slice(s: [Field]) {
+                        ^^^^^^^ Invalid type found in the entry point to a program
+                        ~~~~~~~ Vector is not a valid entry point type. Found: [Field]
+        let _ = s;
+    }
+
+    #[export]
+    pub fn exp_fmt(s: fmtstr<2, (Field,)>) -> Field {
+                      ^^^^^^^^^^^^^^^^^^^ Invalid type found in the entry point to a program
+                      ~~~~~~~~~~~~~~~~~~~ Invalid entry point type: fmtstr<2, (Field,)>
+        let _ = s;
+        1
+    }
+
+    #[export]
+    pub fn exp_ret(x: Field) -> fn(Field) -> Field {
+                                ^^^^^^^^^^^^^^^^^^ Invalid type found in the entry point to a program
+                                ~~~~~~~~~~~~~~~~~~ Invalid entry point type: fn(Field) -> Field
+        let _ = x;
+        |y: Field| y
+    }
+    "#;
+    check_errors(src);
+}
+
+#[test]
 fn warns_on_unnecessary_mut_function_parameter() {
     let src = r#"
     fn foo(mut x: Field) -> Field {
