@@ -300,7 +300,7 @@ If it doesn't open a browser for you, visit `localhost:5173`. You should now see
 
 ![Noir Webapp UI](@site/static/img/guides/noirjs_webapp/webapp1.png)
 
-Now, our circuit requires a private input `fn main(age: u8)`, and fails if it is less than 18. Let's see if it works. Submit any number above 18 (as long as it fits in 8 bits) and you should get a valid proof. Otherwise the proof won't generate correctly.
+Now, our circuit requires a private input `fn main(age: u8)`, and fails if it is 18 or less. Let's see if it works. Submit any number above 18 (as long as it fits in 8 bits) and you should get a valid proof. Otherwise the proof won't generate correctly.
 
 The contents of the "proof" box aren't meant to be human-readable; it's the raw proof data.
 
