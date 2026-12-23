@@ -23,6 +23,7 @@ interface Page {
 }
 interface Pagefind {
   options(options: { baseUrl: string; excerptLength: number; excerptEllipsis: string }): Promise<void>;
+  filters(): Promise<unknown>;
   search(
     term: string,
     options: { filters: Record<string, { any: string[] }> },
@@ -39,20 +40,33 @@ interface Row {
 }
 type Outcome = { term: string; total: number; rows: Row[] } | 'failed' | null;
 
-async function searchIndex(baseUrl: string, term: string, tags: string[], limit: number, signal: AbortSignal) {
+let started: Promise<Pagefind> | undefined;
+
+async function start(baseUrl: string): Promise<Pagefind> {
   const url = `${baseUrl}pagefind/pagefind.js`;
   const pagefind: Pagefind = await import(/* webpackIgnore: true */ url);
   try {
     await pagefind.options({ baseUrl, excerptLength: 20, excerptEllipsis: '…' });
-    const { results } = await pagefind.search(term, { filters: { docusaurus_tag: { any: tags } } });
-    const pages = await Promise.all(results.slice(0, limit).map((result) => result.data()));
-    return { total: results.length, pages };
+    // The first call that waits for the start, and throws if it failed.
+    await pagefind.filters();
+    return pagefind;
   } catch (error) {
-    // Pagefind keeps failing after a failed start, so the next search needs a new instance. All searches
-    // share one: a replaced search must leave it to the newer one.
-    if (!signal.aborted) await pagefind.destroy();
+    // Pagefind never recovers from a failed start; without this, the next one would get the same instance.
+    await pagefind.destroy();
     throw error;
   }
+}
+
+async function searchIndex(baseUrl: string, term: string, tags: string[], limit: number) {
+  // Every panel on the page shares one instance.
+  started ??= start(baseUrl).catch((error) => {
+    started = undefined;
+    throw error;
+  });
+  const pagefind = await started;
+  const { results } = await pagefind.search(term, { filters: { docusaurus_tag: { any: tags } } });
+  const pages = await Promise.all(results.slice(0, limit).map((result) => result.data()));
+  return { total: results.length, pages };
 }
 
 function toRows(page: Page, versionPath: string): Row[] {
@@ -111,19 +125,19 @@ export default function SearchPanel({ initialQuery = '', onQueryChange, onClose 
       setOutcome(null);
       return undefined;
     }
-    const controller = new AbortController();
+    let replaced = false;
     const timer = setTimeout(async () => {
       let next: Outcome;
       try {
-        const { total, pages } = await searchIndex(baseUrl, term, tags.split(' '), limit, controller.signal);
+        const { total, pages } = await searchIndex(baseUrl, term, tags.split(' '), limit);
         next = { term, total, rows: pages.flatMap((page) => toRows(page, version.path)) };
       } catch {
         next = 'failed';
       }
-      if (!controller.signal.aborted) setOutcome(next);
+      if (!replaced) setOutcome(next);
     }, DEBOUNCE_MS);
     return () => {
-      controller.abort();
+      replaced = true;
       clearTimeout(timer);
     };
   }, [term, limit, tags, version.path, baseUrl]);

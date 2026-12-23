@@ -52,7 +52,7 @@ async function buildIndex() {
   const files = fs.readdirSync(BUILD_DIR, { recursive: true }).filter((file) => file.endsWith('.html'));
   for (const file of files) {
     const html = fs.readFileSync(path.join(BUILD_DIR, file), 'utf8');
-    // Docs pages, and only they, have this element.
+    // The class Docusaurus puts on the content of a docs page, and on nothing else.
     if (!html.includes('theme-doc-markdown')) continue;
 
     // Relative to the site root; the browser adds the base URL.
