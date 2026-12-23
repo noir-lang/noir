@@ -1,0 +1,181 @@
+.trigger {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  height: 2.25rem;
+  padding: 0 0.5rem 0 0.75rem;
+  border: 1px solid var(--ifm-color-emphasis-300);
+  border-radius: 2rem;
+  background: var(--ifm-background-surface-color);
+  color: var(--ifm-color-emphasis-800);
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.triggerLabel {
+  margin-right: 0.75rem;
+}
+
+.trigger:hover,
+.trigger:focus-visible,
+.close:focus-visible,
+.more:focus-visible {
+  outline: 2px solid var(--ifm-color-primary);
+}
+
+.dialog {
+  width: min(42rem, 100vw - 2rem);
+  max-width: none;
+  height: fit-content;
+  max-height: 76vh;
+  margin: 12vh auto 0;
+  padding: 0;
+  border-radius: 0.75rem;
+  background: var(--ifm-background-surface-color);
+  box-shadow: var(--ifm-global-shadow-tl);
+  color: var(--ifm-font-color-base);
+}
+
+.dialog::backdrop {
+  background: rgb(0 0 0 / 50%);
+}
+
+:global(html):has(.dialog[open]) {
+  overflow: hidden;
+}
+
+.dialog .panel {
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+}
+
+.header {
+  display: flex;
+  gap: 0.5rem;
+  padding: 1rem;
+  border-bottom: 1px solid var(--ifm-color-emphasis-300);
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  height: 2.75rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--ifm-color-emphasis-400);
+  border-radius: 0.5rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.input:focus {
+  outline: 2px solid var(--ifm-color-primary);
+}
+
+.input::placeholder,
+.status,
+.trail {
+  color: var(--ifm-color-emphasis-800);
+}
+
+.close,
+.more {
+  padding: 0.4rem 0.75rem;
+  border: 1px solid var(--ifm-color-emphasis-300);
+  border-radius: 0.5rem;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0.75rem 1rem 1rem;
+}
+
+.status {
+  margin: 0 0 0.5rem;
+  font-size: 0.85rem;
+}
+
+.page,
+.heading {
+  display: block;
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid transparent;
+  color: inherit;
+}
+
+.heading {
+  margin-left: 1rem;
+  border-left-color: var(--ifm-color-emphasis-300);
+}
+
+.page:hover,
+.heading:hover {
+  color: inherit;
+  text-decoration: none;
+}
+
+.page[aria-selected='true'],
+.heading[aria-selected='true'] {
+  border-left-color: var(--ifm-color-primary);
+  background: var(--ifm-color-emphasis-200);
+}
+
+.trail,
+.title,
+.excerpt {
+  display: block;
+}
+
+.trail {
+  font-size: 0.75rem;
+}
+
+.title {
+  font-weight: var(--ifm-font-weight-semibold);
+}
+
+.excerpt {
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.excerpt mark {
+  background: none;
+  color: var(--ifm-color-primary);
+  font-weight: var(--ifm-font-weight-bold);
+}
+
+.more {
+  display: block;
+  width: 100%;
+  margin-top: 0.75rem;
+}
+
+@media (max-width: 996px) {
+  .triggerLabel,
+  .trigger kbd {
+    display: none;
+  }
+
+  .trigger {
+    padding: 0 0.6rem;
+  }
+}
+
+@media (max-width: 600px) {
+  .dialog {
+    width: 100vw;
+    height: 100dvh;
+    max-height: none;
+    margin: 0;
+    border-radius: 0;
+  }
+}

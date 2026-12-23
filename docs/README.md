@@ -77,6 +77,20 @@ contents hosting service.
 yarn serve
 ```
 
+## Search
+
+<!-- cspell:ignore pagefind -->
+
+Search is built with the site and needs no external service. The last step of `yarn build`,
+`scripts/search_index.mjs`, indexes every docs page into `build/pagefind` with
+[Pagefind](https://pagefind.app). `src/components/Search` searches that index in the browser, in the
+version of the docs being read. `yarn dev` builds no index: to try the search, run `yarn build` and
+then `yarn production:serve`.
+
+The same script then checks the index. The build fails when a version has pages missing from it, or
+when a query listed in `PROBES` finds nothing. It only warns when a query finds results but not its
+page: if that page moved, add the new path to `PROBES`.
+
 ## Production Testing
 
 The site will be deployed at `noir-lang.org/docs/`. Test production configuration locally:

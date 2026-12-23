@@ -13,7 +13,6 @@
   --ifm-color-primary-light: #594871;
   --ifm-color-primary-lighter: #5d4b76;
   --ifm-color-primary-lightest: #695486;
-  --search-local-highlight-color: #2f1f49;
   --ifm-menu-color-background-active: #f6f8fa;
   --ifm-code-font-size: 95%;
   --ifm-breadcrumb-color-active: #F6FBFC;
@@ -40,13 +39,6 @@
 
   --docusaurus-highlighted-code-line-bg: rgba(0, 0, 0, 0.3);
   --ifm-link-color: var(--ifm-color-primary);
-}
-
-html[data-theme='dark'] {
-  --search-local-highlight-color: #f5bda9;
-  --search-local-muted-color: #F6FBFC;
-  --search-local-hit-active-color: #1b1b1d;
-  --search-local-hit-color: #F6FBFC;
 }
 
 [data-theme='dark'] .footer {
@@ -208,10 +200,6 @@ html[data-theme='dark'] {
 ::after {
   border-width: 0;
   border-style: solid;
-}
-
-input#docsearch-input {
-  background-color: transparent;
 }
 
 
