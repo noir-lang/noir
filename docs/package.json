@@ -15,7 +15,6 @@
     "cut_version": "yarn version::stables && ./scripts/cut_version.sh"
   },
   "dependencies": {
-    "@cookbookdev/docsbot": "^4.25.15",
     "@docusaurus/core": "^3.10.1",
     "@docusaurus/preset-classic": "^3.10.1",
     "@getbrevo/brevo": "^4.0.1",

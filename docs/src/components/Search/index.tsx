@@ -3,11 +3,9 @@ import { useLocation } from '@docusaurus/router';
 import SearchPanel from './SearchPanel';
 import styles from './styles.module.css';
 
-function isTyping(event: KeyboardEvent): boolean {
-  // `event.target` hides inputs inside a shadow root, such as the one of "Ask Cookbook".
-  const element = event.composedPath()[0];
+function isTyping({ target }: KeyboardEvent): boolean {
   return (
-    element instanceof HTMLElement && (element.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName))
+    target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
   );
 }
 
