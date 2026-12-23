@@ -174,7 +174,7 @@
   .dialog {
     width: 100vw;
     height: 100dvh;
-    max-height: none;
+    max-height: 100dvh;
     margin: 0;
     border-radius: 0;
   }

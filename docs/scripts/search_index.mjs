@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { close, createIndex } from 'pagefind';
 
 const DOCS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,7 +23,7 @@ const EXCLUDE_SELECTORS = [
   '.katex-html',
 ];
 
-// In every served version, each query must have results, with one of its pages in the first `PROBE_DEPTH`.
+// In every served version, each query must have results; the build only warns when its page is not near the top.
 // A page that moves needs its new path here, next to the old one that older versions still use.
 const PROBES = {
   BoundedVec: ['libraries/standard_library/containers/boundedvec'],
@@ -32,7 +32,7 @@ const PROBES = {
 };
 const PROBE_DEPTH = 10;
 
-/** Marks the page's content and version for Pagefind. The page on disk is not changed. */
+// Only the index sees the stamped page; the served file stays as built.
 function stamp(html, tag) {
   const stamped = html.replace(
     /<article(?=[\s>])([^>]*)>/,
@@ -52,12 +52,17 @@ async function buildIndex() {
   const files = fs.readdirSync(BUILD_DIR, { recursive: true }).filter((file) => file.endsWith('.html'));
   for (const file of files) {
     const html = fs.readFileSync(path.join(BUILD_DIR, file), 'utf8');
-    const tag = html.match(/ name="docusaurus_tag" content="(docs-[\w.-]+)"/)?.[1];
-    if (!tag || file === '404.html') continue;
+    // Docs pages, and only they, have this element.
+    if (!html.includes('theme-doc-markdown')) continue;
 
     // Relative to the site root; the browser adds the base URL.
-    const url = `/${file.replace(/(^|\/)index\.html$/, '$1').replace(/\.html$/, '')}`;
+    const url = `/${file
+      .replaceAll(path.sep, '/')
+      .replace(/(^|\/)index\.html$/, '$1')
+      .replace(/\.html$/, '')}`;
     try {
+      const tag = html.match(/ name="docusaurus_tag" content="(docs-[\w.-]+)"/)?.[1];
+      if (!tag) throw new Error('the page has no docusaurus_tag');
       const { errors } = await index.addHTMLFile({ url, content: stamp(html, tag) });
       if (errors.length) throw new Error(errors.join('; '));
       built[tag] = (built[tag] ?? 0) + 1;
@@ -85,7 +90,7 @@ async function loadBundle() {
     document: { documentElement: { lang: 'en' }, querySelector: () => null, currentScript: null },
     location: new URL('http://localhost/'),
   });
-  const pagefind = await import(path.join(BUNDLE_DIR, 'pagefind.js'));
+  const pagefind = await import(pathToFileURL(path.join(BUNDLE_DIR, 'pagefind.js')).href);
   await pagefind.options({ basePath: `http://127.0.0.1:${server.address().port}/` });
   await pagefind.init();
   return { pagefind, server };

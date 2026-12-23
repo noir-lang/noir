@@ -39,7 +39,7 @@ interface Row {
 }
 type Outcome = { term: string; total: number; rows: Row[] } | 'failed' | null;
 
-async function searchIndex(baseUrl: string, term: string, tags: string[], limit: number) {
+async function searchIndex(baseUrl: string, term: string, tags: string[], limit: number, signal: AbortSignal) {
   const url = `${baseUrl}pagefind/pagefind.js`;
   const pagefind: Pagefind = await import(/* webpackIgnore: true */ url);
   try {
@@ -48,8 +48,9 @@ async function searchIndex(baseUrl: string, term: string, tags: string[], limit:
     const pages = await Promise.all(results.slice(0, limit).map((result) => result.data()));
     return { total: results.length, pages };
   } catch (error) {
-    // Pagefind keeps failing after a failed start; the next search needs a new instance.
-    await pagefind.destroy();
+    // Pagefind keeps failing after a failed start, so the next search needs a new instance. All searches
+    // share one: a replaced search must leave it to the newer one.
+    if (!signal.aborted) await pagefind.destroy();
     throw error;
   }
 }
@@ -80,15 +81,15 @@ function Excerpt({ html }: { html: string }): ReactNode {
 
 interface Props {
   initialQuery?: string;
-  /** Closes the dialog around the panel, if it is in one. */
+  onQueryChange?: (query: string) => void;
   onClose?: () => void;
 }
 
-/** The search box and its results, limited to the docs version being read. */
-export default function SearchPanel({ initialQuery = '', onClose }: Props): ReactNode {
+export default function SearchPanel({ initialQuery = '', onQueryChange, onClose }: Props): ReactNode {
   const baseUrl = useBaseUrl('/');
   const history = useHistory();
   // Both hooks resolve to the version being read, else the preferred one, else the latest.
+  // The tags are a string because the hook returns a new array on every render, which would restart the search.
   const tags = useDocsContextualSearchTags().join(' ');
   const version = useDocsVersionCandidates()[0];
 
@@ -96,31 +97,33 @@ export default function SearchPanel({ initialQuery = '', onClose }: Props): Reac
   const listId = useId();
   const [query, setQuery] = useState(initialQuery);
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const [active, setActive] = useState(0);
+  const [selected, setSelected] = useState(0);
   const [outcome, setOutcome] = useState<Outcome>(null);
 
   const term = query.trim();
   const found = outcome === 'failed' ? null : outcome;
   const rows = found?.rows ?? [];
+  // New results can be fewer than the ones the selection was made in.
+  const active = Math.min(selected, Math.max(rows.length - 1, 0));
 
   useEffect(() => {
     if (!term) {
       setOutcome(null);
       return undefined;
     }
-    let superseded = false;
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       let next: Outcome;
       try {
-        const { total, pages } = await searchIndex(baseUrl, term, tags.split(' '), limit);
+        const { total, pages } = await searchIndex(baseUrl, term, tags.split(' '), limit, controller.signal);
         next = { term, total, rows: pages.flatMap((page) => toRows(page, version.path)) };
       } catch {
         next = 'failed';
       }
-      if (!superseded) setOutcome(next);
+      if (!controller.signal.aborted) setOutcome(next);
     }, DEBOUNCE_MS);
     return () => {
-      superseded = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [term, limit, tags, version.path, baseUrl]);
@@ -130,7 +133,7 @@ export default function SearchPanel({ initialQuery = '', onClose }: Props): Reac
     if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && rows.length) {
       event.preventDefault();
       const next = (active + (event.key === 'ArrowDown' ? 1 : rows.length - 1)) % rows.length;
-      setActive(next);
+      setSelected(next);
       document.getElementById(`${listId}-${next}`)?.scrollIntoView({ block: 'nearest' });
     } else if (event.key === 'Enter' && found?.term === term && rows[active]) {
       event.preventDefault();
@@ -165,8 +168,9 @@ export default function SearchPanel({ initialQuery = '', onClose }: Props): Reac
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
+            onQueryChange?.(event.target.value);
             setLimit(PAGE_SIZE);
-            setActive(0);
+            setSelected(0);
           }}
           onKeyDown={onKeyDown}
         />
@@ -191,7 +195,7 @@ export default function SearchPanel({ initialQuery = '', onClose }: Props): Reac
               className={row.trail === undefined ? styles.heading : styles.page}
               to={row.href}
               onClick={onClose}
-              onMouseMove={() => setActive(i)}
+              onMouseMove={() => setSelected(i)}
             >
               {row.trail && <span className={styles.trail}>{row.trail}</span>}
               <span className={styles.title}>{row.title}</span>

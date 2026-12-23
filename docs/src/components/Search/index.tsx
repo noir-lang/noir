@@ -11,7 +11,6 @@ function isTyping(event: KeyboardEvent): boolean {
   );
 }
 
-/** The navbar's search button and the dialog it opens. */
 export default function Search(): ReactNode {
   const { pathname } = useLocation();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -22,8 +21,11 @@ export default function Search(): ReactNode {
   useEffect(() => {
     if (/Mac|iPhone|iPad/.test(navigator.platform)) setModifier('⌘');
     const onKeyDown = (event: KeyboardEvent) => {
-      const shortcut = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
-      if (shortcut || (event.key === '/' && !isTyping(event))) {
+      const { key, ctrlKey, metaKey, altKey, shiftKey } = event;
+      const shortcut = (ctrlKey || metaKey) && !altKey && !shiftKey && key.toLowerCase() === 'k';
+      // Some keyboards type "/" with Shift, so Shift is allowed here.
+      const slash = key === '/' && !ctrlKey && !metaKey && !altKey && !isTyping(event);
+      if (shortcut || slash) {
         event.preventDefault();
         setIsOpen(true);
       }
