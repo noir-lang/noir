@@ -9,20 +9,20 @@ NoirJS is a Typescript package meant to work both in a browser and a server envi
 
 In this tutorial, we will combine NoirJS with Aztec's Barretenberg backend to build a simple web app. From here, you should get an idea of how to proceed with your own Noir projects.
 
-You can find the complete app code for this guide [here](https://github.com/noir-lang/tiny-noirjs-app).
+You can find the complete app code for this guide [here](https://github.com/noir-lang/noir/tree/master/examples/browser).
 
 ## Dependencies
 
 Before we start, we want to make sure we have Node installed. If you don't have it already you can install it [here](https://nodejs.org/en/download), we recommend using [Yarn](https://yarnpkg.com/getting-started/install) as our package manager for this tutorial.
 
-We'll also need version 1.0.0-beta.20 nargo installed, see the Noir [installation guide](../installation.md) for details.
+We'll also need version 1.1.0 nargo installed, see the Noir [installation guide](../installation.md) for details.
 
 We'll keep this barebones. Doing the bare minimum is not only simple, but also allows you to easily adapt it to almost any frontend framework.
 
 This means we can start with the dependencies even on an empty folder:
 
 ```bash
-yarn add @noir-lang/noir_js@1.0.0-beta.20 @aztec/bb.js@3.0.0-nightly.20251104 buffer vite vite-plugin-node-polyfills@0.17.0
+yarn add @noir-lang/noir_js@1.1.0 @aztec-foundation/bb.js@6.0.0 buffer vite@8 vite-plugin-node-polyfills@0.28.0
 ```
 
 Wait, what are these dependencies?
@@ -32,7 +32,7 @@ Wait, what are these dependencies?
 
 :::info
 
-In this guide, we will install versions pinned to 1.0.0-beta.20. These work with Barretenberg version 3.0.0-nightly.20251104, so we are using that version too. You can also try older or later versions.
+The `noir_js` and `bb.js` versions above are a tested pair. You can also try older or later versions, but the two must be compatible with each other and with your `nargo` version.
 
 :::
 
@@ -81,6 +81,8 @@ This will write the compiled circuit into the `target` directory, which we'll th
 A single `html` file and a single `js` file are enough for this app. Let's create them in the project root:
 
 ```bash
+cd ..
+
 touch index.html index.js
 ```
 
@@ -129,6 +131,12 @@ At this point in the tutorial, your folder structure should look like this:
 Next we want to execute our circuit to get the witness, and then feed that witness to Barretenberg. Both packages are straightforward to work with. Let's import them at the top of the file and initialize the WASM modules:
 
 #include_code imports examples/browser/index.js js
+
+The example app keeps its circuit next to `index.js`. Ours is in the `circuit` folder, so change the last import to:
+
+```js
+import circuit from './circuit/target/circuit.json';
+```
 
 And instantiate them inside our try-catch block:
 
