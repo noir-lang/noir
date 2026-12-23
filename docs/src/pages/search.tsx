@@ -16,7 +16,7 @@ export default function SearchPage(): ReactNode {
       </Head>
       <main className="container margin-vert--lg">
         <h1>Search the docs</h1>
-        <BrowserOnly>{() => <SearchPanel initialQuery={query} onQueryChange={setQuery} />}</BrowserOnly>
+        <BrowserOnly>{() => <SearchPanel query={query} onQueryChange={setQuery} />}</BrowserOnly>
       </main>
     </Layout>
   );

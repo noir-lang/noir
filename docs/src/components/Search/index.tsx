@@ -15,6 +15,7 @@ export default function Search(): ReactNode {
   const { pathname } = useLocation();
   const dialog = useRef<HTMLDialogElement>(null);
   const [isOpen, setIsOpen] = useState(false);
+  const [query, setQuery] = useState('');
   const [modifier, setModifier] = useState('Ctrl');
   const close = () => dialog.current?.close();
 
@@ -66,10 +67,13 @@ export default function Search(): ReactNode {
         ref={dialog}
         className={styles.dialog}
         aria-label="Search the docs"
-        onClose={() => setIsOpen(false)}
+        onClose={() => {
+          setIsOpen(false);
+          setQuery('');
+        }}
         onMouseDown={(event) => event.target === event.currentTarget && close()}
       >
-        {isOpen && <SearchPanel onClose={close} />}
+        {isOpen && <SearchPanel query={query} onQueryChange={setQuery} onClose={close} />}
       </dialog>
     </>
   );

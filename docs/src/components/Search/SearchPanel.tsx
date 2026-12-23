@@ -94,12 +94,12 @@ function Excerpt({ html }: { html: string }): ReactNode {
 }
 
 interface Props {
-  initialQuery?: string;
-  onQueryChange?: (query: string) => void;
+  query: string;
+  onQueryChange: (query: string) => void;
   onClose?: () => void;
 }
 
-export default function SearchPanel({ initialQuery = '', onQueryChange, onClose }: Props): ReactNode {
+export default function SearchPanel({ query, onQueryChange, onClose }: Props): ReactNode {
   const baseUrl = useBaseUrl('/');
   const history = useHistory();
   // Both hooks resolve to the version being read, else the preferred one, else the latest.
@@ -109,7 +109,6 @@ export default function SearchPanel({ initialQuery = '', onQueryChange, onClose 
 
   const input = useRef<HTMLInputElement>(null);
   const listId = useId();
-  const [query, setQuery] = useState(initialQuery);
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [selected, setSelected] = useState(0);
   const [outcome, setOutcome] = useState<Outcome>(null);
@@ -119,6 +118,11 @@ export default function SearchPanel({ initialQuery = '', onQueryChange, onClose 
   const rows = found?.rows ?? [];
   // New results can be fewer than the ones the selection was made in.
   const active = Math.min(selected, Math.max(rows.length - 1, 0));
+
+  useEffect(() => {
+    setLimit(PAGE_SIZE);
+    setSelected(0);
+  }, [query]);
 
   useEffect(() => {
     if (!term) {
@@ -180,12 +184,7 @@ export default function SearchPanel({ initialQuery = '', onQueryChange, onClose 
           aria-controls={listId}
           aria-activedescendant={rows.length ? `${listId}-${active}` : undefined}
           value={query}
-          onChange={(event) => {
-            setQuery(event.target.value);
-            onQueryChange?.(event.target.value);
-            setLimit(PAGE_SIZE);
-            setSelected(0);
-          }}
+          onChange={(event) => onQueryChange(event.target.value)}
           onKeyDown={onKeyDown}
         />
         {onClose && (
