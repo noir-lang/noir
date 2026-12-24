@@ -393,7 +393,7 @@ impl Elaborator<'_> {
             let output = true;
             if let Err(err) = Self::check_if_type_is_valid_for_program(
                 &return_type,
-                is_entry_point || func.is_test_or_fuzz(),
+                is_entry_point || func.is_test_or_fuzz() || func.attributes().has_export(),
                 func.has_inline_attribute(),
                 output,
                 func.return_type().location,
@@ -523,6 +523,7 @@ impl Elaborator<'_> {
         let is_crate_root = self.is_at_crate_root();
         let is_entry_point = func.is_entry_point(self.is_function_in_contract(), is_crate_root);
         let is_test_or_fuzz = func.is_test_or_fuzz();
+        let has_export = func.attributes().has_export();
 
         let has_inline_attribute = func.has_inline_attribute();
         let is_pub_allowed = self.pub_allowed(func, self.is_function_in_contract(), is_crate_root);
@@ -577,7 +578,7 @@ impl Elaborator<'_> {
             let output = false;
             if let Err(err) = Self::check_if_type_is_valid_for_program(
                 &typ,
-                is_entry_point || is_test_or_fuzz,
+                is_entry_point || is_test_or_fuzz || has_export,
                 has_inline_attribute,
                 output,
                 type_location,
