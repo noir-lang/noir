@@ -368,6 +368,11 @@ impl CompileOptions {
         if self.disable_comptime_printing { ComptimeIo::silent() } else { ComptimeIo::stdout() }
     }
 
+    /// The Brillig memory layout requested by the stack and scratch space flags.
+    pub fn brillig_layout(&self) -> LayoutConfig {
+        LayoutConfig::new(self.max_stack_frame_size, self.num_stack_frames, self.max_scratch_space)
+    }
+
     pub fn as_ssa_options(&self, package_build_path: PathBuf) -> SsaEvaluatorOptions {
         SsaEvaluatorOptions {
             ssa_logging: if !self.show_ssa_pass.is_empty() {
@@ -381,11 +386,7 @@ impl CompileOptions {
                 enable_debug_trace: self.show_brillig,
                 enable_debug_assertions: self.enable_brillig_debug_assertions,
                 show_opcode_advisories: self.show_brillig_opcode_advisories,
-                layout: LayoutConfig::new(
-                    self.max_stack_frame_size,
-                    self.num_stack_frames,
-                    self.max_scratch_space,
-                ),
+                layout: self.brillig_layout(),
                 copy_site_registry: None,
             },
             print_codegen_timings: self.benchmark_codegen,
@@ -426,6 +427,9 @@ impl CompileOptions {
 pub enum CompileError {
     MonomorphizationError(MonomorphizationError),
     RuntimeError(RuntimeError),
+    /// The Brillig memory layout set by `--num-stack-frames`, `--max-stack-frame-size` and
+    /// `--max-scratch-space` does not fit in the address space.
+    InvalidBrilligLayout(String),
 }
 
 impl From<MonomorphizationError> for CompileError {
@@ -445,6 +449,9 @@ impl From<CompileError> for CustomDiagnostic {
         match error {
             CompileError::RuntimeError(err) => err.into(),
             CompileError::MonomorphizationError(err) => err.into(),
+            CompileError::InvalidBrilligLayout(message) => {
+                CustomDiagnostic::from_message(&message, FileId::dummy())
+            }
         }
     }
 }
@@ -1100,6 +1107,8 @@ fn compile_monomorphized(
 ) -> Result<CompiledProgram, CompileError> {
     let MonomorphizedProgram { program, hash, abi_parameters, abi_return_type, main_location } =
         monomorphized;
+
+    options.brillig_layout().validate().map_err(CompileError::InvalidBrilligLayout)?;
 
     let return_visibility = program.return_visibility();
     let mut ssa_evaluator_options = options.as_ssa_options(package_build_path.to_path_buf());

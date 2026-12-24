@@ -92,6 +92,36 @@ impl LayoutConfig {
         self.max_scratch_space
     }
 
+    /// Checks that the layout fits in Brillig's 32-bit address space.
+    ///
+    /// The sizes come from command-line flags, so they can be large enough for
+    /// [`LayoutConfig::max_stack_size`] to overflow, or for the stack to end past the last
+    /// addressable slot. Codegen assumes neither happens and fails with an internal error,
+    /// so callers should reject such a layout up front with this check.
+    ///
+    /// This covers `{reserved} {scratch space} {stack}`. Globals and call data depend on the
+    /// program and are still checked during codegen.
+    pub fn validate(&self) -> Result<(), String> {
+        let max_slots = u32::MAX as usize;
+        let end = self
+            .num_stack_frames
+            .checked_mul(self.max_stack_frame_size)
+            .and_then(|stack_size| stack_size.checked_add(self.max_scratch_space))
+            .and_then(|size| size.checked_add(ReservedRegisters::len()));
+        match end {
+            Some(end) if end <= max_slots => Ok(()),
+            _ => Err(format!(
+                "The Brillig memory layout does not fit in the 32-bit address space: \
+                 --num-stack-frames ({}) * --max-stack-frame-size ({}) plus \
+                 --max-scratch-space ({}) must not exceed {} memory slots",
+                self.num_stack_frames,
+                self.max_stack_frame_size,
+                self.max_scratch_space,
+                max_slots - ReservedRegisters::len(),
+            )),
+        }
+    }
+
     /// Memory region occupied by the scratch space:
     /// `{reserved} [scratch space] {globals} {entry point} {stack} {heap}`.
     ///
@@ -801,12 +831,54 @@ mod tests {
     use acvm::acir::brillig::MemoryAddress;
 
     use crate::brillig::brillig_ir::{
-        LayoutConfig,
+        LayoutConfig, ReservedRegisters,
         registers::{
             DeallocationListAllocator, GlobalSpace, MAX_STACK_FRAME_SIZE, MIN_SCRATCH_SPACE,
             NUM_STACK_FRAMES, RegisterAllocator, ScratchSpace, Stack,
         },
     };
+
+    #[test]
+    fn default_layout_is_valid() {
+        assert!(LayoutConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn layout_whose_stack_size_overflows_is_rejected() {
+        // `--num-stack-frames 18446744073709551615` with the default frame size.
+        let layout = LayoutConfig::new(MAX_STACK_FRAME_SIZE, usize::MAX, MIN_SCRATCH_SPACE);
+        assert!(layout.validate().is_err());
+
+        // A frame size of `usize::MAX` on its own also overflows once multiplied by the
+        // default number of frames.
+        let layout = LayoutConfig::new(usize::MAX, NUM_STACK_FRAMES, MIN_SCRATCH_SPACE);
+        assert!(layout.validate().is_err());
+
+        // `--num-stack-frames 9223372036854775807 --max-stack-frame-size 9223372036854775808`
+        let layout = LayoutConfig::new(usize::MAX / 2 + 1, usize::MAX / 2, MIN_SCRATCH_SPACE);
+        assert!(layout.validate().is_err());
+    }
+
+    #[test]
+    fn layout_past_the_32_bit_address_space_is_rejected() {
+        // Does not overflow `usize`, but the stack would end past `u32::MAX`.
+        let layout = LayoutConfig::new(1 << 16, 1 << 16, MIN_SCRATCH_SPACE);
+        assert!(layout.validate().is_err());
+
+        // A huge scratch space alone is also rejected.
+        let layout = LayoutConfig::new(MAX_STACK_FRAME_SIZE, NUM_STACK_FRAMES, usize::MAX);
+        assert!(layout.validate().is_err());
+    }
+
+    #[test]
+    fn largest_layout_that_fits_is_accepted() {
+        let max_slots = u32::MAX as usize - ReservedRegisters::len();
+        let layout = LayoutConfig::new(1, max_slots - MIN_SCRATCH_SPACE, MIN_SCRATCH_SPACE);
+        assert!(layout.validate().is_ok());
+
+        let layout = LayoutConfig::new(1, max_slots - MIN_SCRATCH_SPACE + 1, MIN_SCRATCH_SPACE);
+        assert!(layout.validate().is_err());
+    }
 
     #[test]
     fn stack_allocations_are_relative_never_scratch() {
