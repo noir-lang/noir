@@ -475,6 +475,92 @@ fn recursive_call_solving_its_own_body_differently_keeps_the_callers_solution() 
 }
 
 #[test]
+fn generic_rebound_by_a_recursive_call_is_restored_on_return() {
+    let src = r#"
+    comptime fn rec<T>(n: u32) -> bool {
+        let inner_ok = if n > 0 { rec::<Wrap<T>>(n - 1) } else { true };
+        let e: [T] = @[];
+        let expected = if n == 2 {
+            quote { [u8] }
+        } else if n == 1 {
+            quote { [Wrap<u8>] }
+        } else {
+            quote { [Wrap<Wrap<u8>>] }
+        };
+        inner_ok & type_of(e).eq(expected.as_type())
+    }
+    fn main() {
+        comptime {
+            assert(rec::<u8>(2));
+        }
+    }
+    "#;
+    check(src);
+}
+
+#[test]
+fn closure_generic_is_restored_on_return_to_a_frame_binding_it_differently() {
+    // `outer` was created where `T` is `u8` and is called where `T` is `Wrap<u8>`; once it returns,
+    // `T` must be `Wrap<u8>` again.
+    let src = r#"
+    comptime fn rec<T, Env>(n: u32, outer: fn[Env]() -> Type) -> bool {
+        let mine = || {
+            let e: [T] = @[];
+            type_of(e)
+        };
+        if n == 0 {
+            let outer_ok = outer().eq(quote { [u8] }.as_type());
+            let e: [T] = @[];
+            outer_ok & type_of(e).eq(quote { [Wrap<u8>] }.as_type())
+        } else {
+            rec::<Wrap<T>, _>(n - 1, mine)
+        }
+    }
+    fn main() {
+        comptime {
+            assert(rec::<u8, _>(1, || quote { [u8] }.as_type()));
+        }
+    }
+    "#;
+    check(src);
+}
+
+#[test]
+fn solve_handed_back_through_several_frames() {
+    // The innermost call solves the element type of a vector created two frames up, so the solve
+    // is handed back through both. `make` has no generics, so the solve stays in its frame and the
+    // next call solves it again differently.
+    let src = r#"
+    comptime fn pick(n: u32) -> Quoted {
+        if n == 0 { quote { S { a: 1 } } } else { quote { 1_u8 } }
+    }
+    comptime fn solve<T>(n: u32, _e: [T]) {
+        let _: T = pick!(n);
+    }
+    comptime fn forward<T>(n: u32, e: [T]) {
+        solve(n, e);
+    }
+    comptime fn make(n: u32) -> bool {
+        let e = @[];
+        forward(n, e);
+        if n == 0 {
+            type_of(e).eq(quote { [S] }.as_type())
+        } else {
+            type_of(e).eq(quote { [u8] }.as_type())
+        }
+    }
+    fn main() {
+        comptime {
+            for i in 0..2 {
+                assert(make(i));
+            }
+        }
+    }
+    "#;
+    check(src);
+}
+
+#[test]
 fn closure_body_solving_a_captured_variable() {
     // The closure's body solves the element type of `e`, which belongs to the frame that created
     // the closure.
