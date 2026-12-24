@@ -74,19 +74,19 @@ cargo := if use-cross != "" { "cross" } else { "cargo" }
 build-bins: install-binstall
     CARGO_BUILD_TARGET="{{ target-host }}" cargo binstall cross@0.2.5 -y --force
 
-    {{ cargo }} build --package nargo_cli --release --target={{ target }} --no-default-features
-    {{ cargo }} build --package noir_profiler --release --target={{ target }} --no-default-features
-    {{ cargo }} build --package noir_inspector --release --target={{ target }} --no-default-features
-    {{ cargo }} build --package noir_artifact_cli --release --target={{ target }} --no-default-features
+    {{ cargo }} build --package nargo_cli --profile dist --target={{ target }} --no-default-features
+    {{ cargo }} build --package noir_profiler --profile dist --target={{ target }} --no-default-features
+    {{ cargo }} build --package noir_inspector --profile dist --target={{ target }} --no-default-features
+    {{ cargo }} build --package noir_artifact_cli --profile dist --target={{ target }} --no-default-features
 
 # Package release artifacts
 [linux]
 package: build-bins
     mkdir dist
-    cp ./target/{{ target }}/release/nargo ./dist/nargo
-    cp ./target/{{ target }}/release/noir-profiler ./dist/noir-profiler
-    cp ./target/{{ target }}/release/noir-inspector ./dist/noir-inspector
-    cp ./target/{{ target }}/release/noir-execute ./dist/noir-execute
+    cp ./target/{{ target }}/dist/nargo ./dist/nargo
+    cp ./target/{{ target }}/dist/noir-profiler ./dist/noir-profiler
+    cp ./target/{{ target }}/dist/noir-inspector ./dist/noir-inspector
+    cp ./target/{{ target }}/dist/noir-execute ./dist/noir-execute
 
     tar -czf noir-{{ target }}.tar.gz -C dist .
 
@@ -94,10 +94,10 @@ package: build-bins
 [macos]
 package: build-bins
     mkdir dist
-    cp ./target/{{ target }}/release/nargo ./dist/nargo
-    cp ./target/{{ target }}/release/noir-profiler ./dist/noir-profiler
-    cp ./target/{{ target }}/release/noir-inspector ./dist/noir-inspector
-    cp ./target/{{ target }}/release/noir-execute ./dist/noir-execute
+    cp ./target/{{ target }}/dist/nargo ./dist/nargo
+    cp ./target/{{ target }}/dist/noir-profiler ./dist/noir-profiler
+    cp ./target/{{ target }}/dist/noir-inspector ./dist/noir-inspector
+    cp ./target/{{ target }}/dist/noir-execute ./dist/noir-execute
 
     7z a -ttar -so -an ./dist/* | 7z a -si ./noir-{{ target }}.tar.gz
 
