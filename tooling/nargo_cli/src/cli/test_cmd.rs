@@ -637,7 +637,14 @@ impl<'a> TestRunner<'a> {
             oracle_executor: Some(Box::new(ComptimeForeignCallExecutor::new(logged_foreign_calls))),
         };
 
-        let result = context.interpret_function(test_function.id, Vec::new(), &mut comptime_io);
+        let force_unconstrained =
+            self.args.compile_options.force_brillig || self.args.compile_options.minimal_ssa;
+        let result = context.interpret_function(
+            test_function.id,
+            Vec::new(),
+            force_unconstrained,
+            &mut comptime_io,
+        );
         let status = nargo::ops::test_status_comptime_interpret_result(result, test_function);
         let status =
             nargo::ops::skip_failure_after_unknown_foreign_call(status, &foreign_calls.borrow());
