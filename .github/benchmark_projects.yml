@@ -1,4 +1,8 @@
-define: &AZ_COMMIT 28549d2f7df060c34c14a13efc9157b0f8ff51d3
+define: &AZ_COMMIT 3614971ee06151494e4265bfb1b4b634fbb2f524
+# The head of aztec-node `main`, bumped weekly with `AZ_COMMIT`. It is not the `labs/` submodule
+# commit that aztec-packages pins, which the aztec-node contract compile job in
+# `test-js-packages.yml` builds, so the two jobs can compile different aztec-node code.
+define_aztec_node: &AZ_NODE_COMMIT 9898599e079e54b5db945b734fa8a3065c52496a
 projects:
   private-kernel-inner:
     repo: AztecProtocol/aztec-packages
@@ -11,7 +15,7 @@ projects:
     brillig-compilation-timeout: 3.0
     brillig-execution-timeout: 0.08
     compilation-memory-limit: 350
-    execution-memory-limit: 300
+    execution-memory-limit: 350
   private-kernel-reset-tail:
     repo: AztecProtocol/aztec-packages
     ref: *AZ_COMMIT
@@ -23,7 +27,7 @@ projects:
     brillig-compilation-timeout: 150
     brillig-execution-timeout: 1
     compilation-memory-limit: 650
-    execution-memory-limit: 350
+    execution-memory-limit: 375
   private-kernel-reset:
     repo: AztecProtocol/aztec-packages
     ref: *AZ_COMMIT
@@ -36,16 +40,16 @@ projects:
     brillig-execution-timeout: 0.35
     compilation-memory-limit: 750
     execution-memory-limit: 350
-  rollup-block-root-first-empty-tx:
+  rollup-block-root-no-txs:
     repo: AztecProtocol/aztec-packages
     ref: *AZ_COMMIT
-    path: noir-projects/fnd/noir-protocol-circuits/crates/rollup-block-root-first-empty-tx
+    path: noir-projects/fnd/noir-protocol-circuits/crates/rollup-block-root-no-txs
     cannot_execute: true
     num_compile_runs: 5
     num_execute_runs: 5
     compilation-timeout: 30
     brillig-compilation-timeout: 30
-    brillig-execution-timeout: 0.01
+    brillig-execution-timeout: 0.05
     compilation-memory-limit: 1500
   rollup-block-root-single-tx:
     repo: AztecProtocol/aztec-packages
@@ -56,7 +60,7 @@ projects:
     num_execute_runs: 1
     compilation-timeout: 250
     brillig-compilation-timeout: 250
-    brillig-execution-timeout: 0.01
+    brillig-execution-timeout: 0.05
     compilation-memory-limit: 10000
   rollup-block-root:
     repo: AztecProtocol/aztec-packages
@@ -116,8 +120,8 @@ projects:
     execution-timeout: 0.01
     brillig-compilation-timeout: 4
     brillig-execution-timeout: 0.01
-    compilation-memory-limit: 450
-    execution-memory-limit: 450
+    compilation-memory-limit: 600
+    execution-memory-limit: 575
   rollup-root:
     repo: AztecProtocol/aztec-packages
     ref: *AZ_COMMIT
@@ -128,8 +132,8 @@ projects:
     execution-timeout: 0.6
     brillig-compilation-timeout: 5
     brillig-execution-timeout: 0.6
-    compilation-memory-limit: 500
-    execution-memory-limit: 450
+    compilation-memory-limit: 600
+    execution-memory-limit: 575
   rollup-tx-base-private:
     repo: AztecProtocol/aztec-packages
     ref: *AZ_COMMIT
@@ -141,7 +145,7 @@ projects:
     brillig-compilation-timeout: 30
     brillig-execution-timeout: 0.75
     compilation-memory-limit: 1700
-    execution-memory-limit: 600
+    execution-memory-limit: 700
   rollup-tx-base-public:
     repo: AztecProtocol/aztec-packages
     ref: *AZ_COMMIT
@@ -153,7 +157,7 @@ projects:
     brillig-compilation-timeout: 120
     brillig-execution-timeout: 0.75
     compilation-memory-limit: 8000
-    execution-memory-limit: 600
+    execution-memory-limit: 700
   semaphore-depth-10:
     repo: noir-lang/noir
     path: test_programs/benchmarks/semaphore_depth_10
@@ -165,6 +169,17 @@ projects:
     brillig-execution-timeout: 0.6
     compilation-memory-limit: 450
     execution-memory-limit: 400
+  fp12-tower-hints:
+    repo: noir-lang/noir
+    path: test_programs/benchmarks/fp12_tower_hints
+    num_compile_runs: 3
+    num_execute_runs: 3
+    compilation-timeout: 40
+    execution-timeout: 0.5
+    brillig-compilation-timeout: 40
+    brillig-execution-timeout: 0.5
+    compilation-memory-limit: 900
+    execution-memory-limit: 450
   sha512-100-bytes:
     repo: noir-lang/noir
     path: test_programs/benchmarks/sha512_100_bytes
@@ -176,3 +191,36 @@ projects:
     brillig-execution-timeout: 5
     compilation-memory-limit: 450
     execution-memory-limit: 400
+  fp12-tower:
+    repo: noir-lang/noir
+    path: test_programs/benchmarks/fp12_tower
+    num_compile_runs: 3
+    num_execute_runs: 3
+    compilation-timeout: 25
+    execution-timeout: 0.5
+    brillig-compilation-timeout: 45
+    brillig-execution-timeout: 0.5
+    compilation-memory-limit: 700
+    execution-memory-limit: 500
+  brillig-large-array-input:
+    repo: noir-lang/noir
+    path: test_programs/benchmarks/brillig_large_array_input
+    num_compile_runs: 10
+    num_execute_runs: 20
+    compilation-timeout: 10
+    execution-timeout: 5
+    brillig-compilation-timeout: 10
+    brillig-execution-timeout: 5
+    compilation-memory-limit: 450
+    execution-memory-limit: 400
+  token-contract:
+    repo: aztec-labs-eng/aztec-node
+    ref: *AZ_NODE_COMMIT
+    path: noir-projects/noir-contracts/contracts/app/token_contract
+    cannot_execute: true
+    cannot_execute_brillig: true
+    num_compile_runs: 1
+    num_execute_runs: 1
+    compilation-timeout: 60
+    brillig-compilation-timeout: 40
+    compilation-memory-limit: 1000

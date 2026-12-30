@@ -3,7 +3,7 @@
 //! These functions may implement error checking for argument count, type-check an
 //! argument for a specific type, returning its value, etc.
 use std::hash::Hash;
-use std::{hash::Hasher, rc::Rc};
+use std::{hash::Hasher, sync::Arc};
 
 use acvm::FieldElement;
 use fm::FileMap;
@@ -11,10 +11,10 @@ use iter_extended::{try_vecmap, vecmap};
 use noirc_errors::Location;
 use siphasher::sip::SipHasher13;
 
-use crate::Shared;
 use crate::ast::{BinaryOp, ItemVisibility, UnaryOp};
 use crate::elaborator::Elaborator;
 use crate::hir::comptime::Integer;
+use crate::hir::comptime::ValueCell;
 use crate::hir::comptime::display::{tokens_to_string, value_to_bytes};
 use crate::hir::comptime::value::unwrap_rc;
 use crate::hir::comptime::value::{FormatStringFragment, StructFields};
@@ -144,34 +144,6 @@ pub(crate) fn check_argument_count(
     }
 }
 
-pub(crate) fn check_one_argument(
-    arguments: Vec<(Value, Location)>,
-    location: Location,
-) -> IResult<(Value, Location)> {
-    let [arg1] = check_arguments(arguments, location)?;
-
-    Ok(arg1)
-}
-
-pub(crate) fn check_two_arguments(
-    arguments: Vec<(Value, Location)>,
-    location: Location,
-) -> IResult<((Value, Location), (Value, Location))> {
-    let [arg1, arg2] = check_arguments(arguments, location)?;
-
-    Ok((arg1, arg2))
-}
-
-#[allow(clippy::type_complexity)]
-pub(crate) fn check_three_arguments(
-    arguments: Vec<(Value, Location)>,
-    location: Location,
-) -> IResult<((Value, Location), (Value, Location), (Value, Location))> {
-    let [arg1, arg2, arg3] = check_arguments(arguments, location)?;
-
-    Ok((arg1, arg2, arg3))
-}
-
 #[allow(clippy::type_complexity)]
 pub(crate) fn check_arguments<const N: usize>(
     arguments: Vec<(Value, Location)>,
@@ -211,7 +183,7 @@ pub(crate) fn get_struct_fields(
 /// Get a specific field of a struct and apply a decoder function on it.
 pub(crate) fn get_struct_field<T>(
     field_name: &str,
-    struct_fields: &HashMap<Rc<String>, Shared<Value>>,
+    struct_fields: &HashMap<Arc<String>, ValueCell>,
     struct_type: &Type,
     location: Location,
     f: impl Fn((Value, Location)) -> IResult<T>,
@@ -281,7 +253,7 @@ pub(crate) fn get_fixed_array_map<T, const N: usize>(
     })
 }
 
-pub(crate) fn get_str((value, location): (Value, Location)) -> IResult<Rc<Vec<u8>>> {
+pub(crate) fn get_str((value, location): (Value, Location)) -> IResult<Arc<Vec<u8>>> {
     match value {
         Value::String(bytes) => Ok(bytes),
         value => {
@@ -291,7 +263,7 @@ pub(crate) fn get_str((value, location): (Value, Location)) -> IResult<Rc<Vec<u8
     }
 }
 
-pub(crate) fn get_ctstring((value, location): (Value, Location)) -> IResult<Rc<Vec<u8>>> {
+pub(crate) fn get_ctstring((value, location): (Value, Location)) -> IResult<Arc<Vec<u8>>> {
     match value {
         Value::CtString(bytes) => Ok(bytes),
         value => type_mismatch(value, Type::Quoted(QuotedType::CtString), location),
@@ -361,7 +333,7 @@ pub(crate) fn get_expr(
 
 pub(crate) fn get_format_string(
     (value, location): (Value, Location),
-) -> IResult<(Rc<Vec<FormatStringFragment>>, Type, u32)> {
+) -> IResult<(Arc<Vec<FormatStringFragment>>, Type, u32)> {
     match value {
         Value::FormatString(fragments, typ, length) => Ok((fragments, typ, length)),
         value => type_mismatch(value, "fmtstr", location),
@@ -433,7 +405,7 @@ pub(crate) fn get_typed_expr((value, location): (Value, Location)) -> IResult<Ty
     }
 }
 
-pub(crate) fn get_quoted((value, location): (Value, Location)) -> IResult<Rc<Vec<LocatedToken>>> {
+pub(crate) fn get_quoted((value, location): (Value, Location)) -> IResult<Arc<Vec<LocatedToken>>> {
     match value {
         Value::Quoted(tokens) => Ok(tokens),
         value => type_mismatch(value, Type::Quoted(QuotedType::Quoted), location),
@@ -728,10 +700,10 @@ pub(super) fn quote_ident(ident: &Ident, location: Location) -> Value {
     Value::Quoted(ident_to_tokens(ident, location))
 }
 
-fn ident_to_tokens(ident: &Ident, location: Location) -> Rc<Vec<LocatedToken>> {
+fn ident_to_tokens(ident: &Ident, location: Location) -> Arc<Vec<LocatedToken>> {
     let token = Token::Ident(ident.to_string());
     let token = LocatedToken::new(token, location);
-    Rc::new(vec![token])
+    Arc::new(vec![token])
 }
 
 /// A deterministic hasher used for the comptime `hash` builtins.
@@ -808,7 +780,7 @@ pub(super) fn hash_item<T: Hash>(
     location: Location,
     get_item: impl FnOnce((Value, Location)) -> IResult<T>,
 ) -> IResult<Value> {
-    let argument = check_one_argument(arguments, location)?;
+    let [argument] = check_arguments(arguments, location)?;
     let item = get_item(argument)?;
 
     let mut hasher = DeterministicHasher::new();
@@ -822,7 +794,7 @@ pub(super) fn eq_item<T: Eq>(
     location: Location,
     mut get_item: impl FnMut((Value, Location)) -> IResult<T>,
 ) -> IResult<Value> {
-    let (self_arg, other_arg) = check_two_arguments(arguments, location)?;
+    let [self_arg, other_arg] = check_arguments(arguments, location)?;
     let self_arg = get_item(self_arg)?;
     let other_arg = get_item(other_arg)?;
     Ok(Value::Bool(self_arg == other_arg))
@@ -848,7 +820,7 @@ pub(crate) fn to_struct(
     typ: Type,
 ) -> Value {
     let fields =
-        fields.into_iter().map(|(k, v)| (Rc::new(k.to_string()), Shared::new(v))).collect();
+        fields.into_iter().map(|(k, v)| (Arc::new(k.to_string()), ValueCell::new(v))).collect();
     Value::Struct(fields, typ)
 }
 
@@ -866,7 +838,7 @@ pub(crate) fn new_unary_op(operator: UnaryOp, typ: Type) -> Option<Value> {
     };
 
     let mut fields = HashMap::default();
-    fields.insert(Rc::new("op".to_string()), Shared::new(Value::field(unary_op_value.into())));
+    fields.insert(Arc::new("op".to_string()), ValueCell::new(Value::field(unary_op_value.into())));
 
     Some(Value::Struct(fields, typ))
 }
@@ -876,7 +848,7 @@ pub(crate) fn new_binary_op(operator: &BinaryOp, typ: Type) -> Value {
     let binary_op_value = operator.contents as u128;
 
     let mut fields = HashMap::default();
-    fields.insert(Rc::new("op".to_string()), Shared::new(Value::field(binary_op_value.into())));
+    fields.insert(Arc::new("op".to_string()), ValueCell::new(Value::field(binary_op_value.into())));
 
     Value::Struct(fields, typ)
 }
@@ -893,7 +865,7 @@ pub(crate) fn visibility_to_quoted(visibility: ItemVisibility, location: Locatio
         ItemVisibility::Public => vec![Token::Keyword(Keyword::Pub)],
     };
     let tokens = vecmap(tokens, |token| LocatedToken::new(token, location));
-    Value::Quoted(Rc::new(tokens))
+    Value::Quoted(Arc::new(tokens))
 }
 
 /// Renders format string fragments to bytes.
@@ -971,10 +943,10 @@ mod tests {
 
     use super::DeterministicHasher;
     use super::{check_return_type_shape, type_shape};
-    use crate::Shared;
     use crate::Type;
     use crate::ast::IntegerBitSize;
     use crate::hir::comptime::Integer;
+    use crate::hir::comptime::ValueCell;
     use crate::hir::comptime::value::Value;
     use crate::shared::Signedness;
 
@@ -1014,8 +986,10 @@ mod tests {
         let u8_value = Value::Integer(Integer::U8(0));
         assert!(check_return_type_shape(&u8_value, type_shape(&u32), loc).is_err());
 
-        let pair =
-            Value::Tuple(vec![Shared::new(Value::Bool(true)), Shared::new(Value::Bool(true))]);
+        let pair = Value::Tuple(vec![
+            ValueCell::new(Value::Bool(true)),
+            ValueCell::new(Value::Bool(true)),
+        ]);
         let triple = Type::Tuple(vec![Type::Bool, Type::Bool, Type::Bool]);
         assert!(check_return_type_shape(&pair, type_shape(&triple), loc).is_err());
     }

@@ -1,5 +1,6 @@
 [package]
 name = "noirc_evaluator"
+publish = false
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -33,7 +34,6 @@ serde.workspace = true
 serde_json.workspace = true
 serde_with = "3.21.0"
 tracing.workspace = true
-chrono = "0.4.37"
 rayon.workspace = true
 cfg-if.workspace = true
 smallvec = { version = "1.13.2", features = ["serde"] }

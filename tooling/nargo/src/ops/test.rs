@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::{fs::OpenOptions, path::PathBuf};
 
 use acvm::{
@@ -14,7 +15,7 @@ use noirc_driver::{CompileError, CompileOptions, compile_no_check};
 use noirc_errors::CustomDiagnostic;
 use noirc_frontend::{
     hir::{
-        Context,
+        CheckedContext,
         comptime::{InterpreterError, Value},
         def_map::{FuzzingHarness, TestFunction},
     },
@@ -56,7 +57,7 @@ pub struct FuzzConfig {
 #[allow(clippy::too_many_arguments)]
 pub fn run_or_fuzz_test<'a, W, B, F, E>(
     blackbox_solver: &B,
-    context: &mut Context,
+    context: &CheckedContext,
     test_function: &TestFunction,
     output: W,
     package_name: String,
@@ -95,7 +96,7 @@ where
 /// Runs a test function. This assumes the function has no arguments.
 pub fn run_test<'a, W, B, F, E>(
     blackbox_solver: &B,
-    context: &mut Context,
+    context: &CheckedContext,
     test_function: &TestFunction,
     output: W,
     config: &CompileOptions,
@@ -107,7 +108,7 @@ where
     F: Fn(Box<dyn std::io::Write + 'a>, layers::Unhandled) -> E,
     E: ForeignCallExecutor<FieldElement>,
 {
-    match compile_no_check(context, config, test_function.id, None, false) {
+    match compile_no_check(context, config, Path::new(""), false, test_function.id, None, false) {
         Ok(compiled_program) => run_test_impl(
             blackbox_solver,
             compiled_program,
@@ -132,22 +133,7 @@ where
     F: Fn(Box<dyn std::io::Write + 'a>, layers::Unhandled) -> E,
     E: ForeignCallExecutor<FieldElement>,
 {
-    let ignore_foreign_call_failures =
-        std::env::var("NARGO_IGNORE_TEST_FAILURES_FROM_FOREIGN_CALLS")
-            .is_ok_and(|var| &var == "true");
-
-    let writer: Box<dyn std::io::Write> = match std::env::var("NARGO_TEST_FOREIGN_CALL_LOG") {
-        Err(_) => Box::new(std::io::empty()),
-        Ok(s) if s == "stdout" => Box::new(std::io::stdout()),
-        Ok(s) => Box::new(
-            OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(PathBuf::from(s))
-                .unwrap(),
-        ),
-    };
+    let writer = test_foreign_call_log();
 
     // Run the backend to ensure the PWG evaluates functions like std::hash::pedersen,
     // otherwise constraints involving these expressions will not error.
@@ -172,12 +158,41 @@ where
 
     let foreign_call_executor = foreign_call_executor.executor;
 
-    if let TestStatus::Fail { .. } = status {
-        if ignore_foreign_call_failures && foreign_call_executor.encountered_unknown_foreign_call {
-            TestStatus::Skipped
-        } else {
-            status
-        }
+    skip_failure_after_unknown_foreign_call(status, &foreign_call_executor)
+}
+
+/// Where a test logs the foreign calls it makes, as set by `NARGO_TEST_FOREIGN_CALL_LOG`: a file
+/// path, or `stdout`. Nothing is logged if it is unset.
+pub fn test_foreign_call_log() -> Box<dyn std::io::Write> {
+    match std::env::var("NARGO_TEST_FOREIGN_CALL_LOG") {
+        Err(_) => Box::new(std::io::empty()),
+        Ok(s) if s == "stdout" => Box::new(std::io::stdout()),
+        Ok(s) => Box::new(
+            OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(PathBuf::from(s))
+                .unwrap(),
+        ),
+    }
+}
+
+/// Reports a failed test as skipped if `NARGO_IGNORE_TEST_FAILURES_FROM_FOREIGN_CALLS` is `true`
+/// and the last foreign call the test made was one nothing could handle, since the failure most
+/// likely comes from that call having no real answer.
+pub fn skip_failure_after_unknown_foreign_call<E>(
+    status: TestStatus,
+    foreign_call_executor: &TestForeignCallExecutor<E>,
+) -> TestStatus {
+    let ignore_foreign_call_failures =
+        std::env::var("NARGO_IGNORE_TEST_FAILURES_FROM_FOREIGN_CALLS")
+            .is_ok_and(|var| &var == "true");
+    if status.failed()
+        && ignore_foreign_call_failures
+        && foreign_call_executor.encountered_unknown_foreign_call
+    {
+        TestStatus::Skipped
     } else {
         status
     }
@@ -185,7 +200,7 @@ where
 
 /// Runs the fuzzer on a test function. This assumes the function has arguments.
 pub fn fuzz_test<'a, W, B, F, E>(
-    context: &mut Context,
+    context: &CheckedContext,
     test_function: &TestFunction,
     output: W,
     package_name: String,
@@ -199,7 +214,7 @@ where
     F: Fn(Box<dyn std::io::Write + 'a>, layers::Unhandled) -> E + Sync,
     E: ForeignCallExecutor<FieldElement>,
 {
-    match compile_no_check(context, config, test_function.id, None, false) {
+    match compile_no_check(context, config, Path::new(""), false, test_function.id, None, false) {
         Ok(_) => fuzz_test_impl::<W, B, F, E>(
             context,
             test_function,
@@ -214,7 +229,7 @@ where
 }
 
 fn fuzz_test_impl<'a, W, B, F, E>(
-    context: &mut Context,
+    context: &CheckedContext,
     test_function: &TestFunction,
     output: W,
     package_name: String,
@@ -383,6 +398,15 @@ pub fn test_status_comptime_interpret_result(
             // Most likely called an unknown oracle function.
             TestStatus::Skipped
         }
+        // A failed oracle call is a failure of the running test, as it is when the test is
+        // executed, not an error in the program.
+        Err(error @ InterpreterError::OracleCallFailed { .. }) if !test_function.should_fail() => {
+            let diagnostic = CustomDiagnostic::from(&error);
+            TestStatus::Fail {
+                message: diagnostic.message.clone(),
+                error_diagnostic: Some(diagnostic),
+            }
+        }
         Err(error) if !test_function.should_fail() => {
             TestStatus::CompileError(CustomDiagnostic::from(&error))
         }
@@ -440,13 +464,13 @@ pub fn check_expected_failure_message(
 }
 
 /// A specialized foreign call executor which tracks whether it has encountered any unknown foreign calls
-pub(crate) struct TestForeignCallExecutor<E> {
+pub struct TestForeignCallExecutor<E> {
     executor: E,
     encountered_unknown_foreign_call: bool,
 }
 
 impl<E> TestForeignCallExecutor<E> {
-    pub(crate) fn new(executor: E) -> Self {
+    pub fn new(executor: E) -> Self {
         Self { executor, encountered_unknown_foreign_call: false }
     }
 }

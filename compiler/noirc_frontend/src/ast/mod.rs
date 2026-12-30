@@ -14,7 +14,6 @@ mod traits;
 mod type_alias;
 mod visitor;
 
-use noirc_errors::Located;
 use noirc_errors::Location;
 use num_bigint::BigInt;
 pub use visitor::AttributeTarget;
@@ -45,7 +44,6 @@ use crate::{
 
 use iter_extended::vecmap;
 
-use strum::IntoEnumIterator;
 use strum_macros::EnumIter;
 
 #[cfg_attr(test, derive(Arbitrary))]
@@ -70,11 +68,7 @@ impl IntegerBitSize {
     }
 }
 
-impl IntegerBitSize {
-    pub fn allowed_sizes() -> Vec<Self> {
-        IntegerBitSize::iter().collect()
-    }
-}
+impl IntegerBitSize {}
 
 impl From<IntegerBitSize> for u32 {
     fn from(size: IntegerBitSize) -> u32 {
@@ -430,10 +424,6 @@ impl UnresolvedTypeData {
         UnresolvedType { typ: self.clone(), location }
     }
 
-    pub fn with_dummy_location(&self) -> UnresolvedType {
-        self.with_location(Location::dummy())
-    }
-
     pub(crate) fn try_into_expression(&self) -> Option<UnresolvedTypeExpression> {
         match self {
             UnresolvedTypeData::Expression(expr) => Some(expr.clone()),
@@ -521,31 +511,6 @@ impl UnresolvedTypeExpression {
             ExpressionKind::AsTraitPath(path) => Ok(UnresolvedTypeExpression::AsTraitPath(path)),
             ExpressionKind::Parenthesized(expr) => Self::from_expr_helper(*expr),
             _ => Err(expr),
-        }
-    }
-
-    pub fn to_expression_kind(&self) -> ExpressionKind {
-        match self {
-            UnresolvedTypeExpression::Variable(path) => ExpressionKind::Variable(path.clone()),
-            UnresolvedTypeExpression::Constant(int, suffix, _) => {
-                ExpressionKind::Literal(Literal::Integer(int.clone(), *suffix))
-            }
-            UnresolvedTypeExpression::BinaryOperation(lhs, op, rhs, location) => {
-                ExpressionKind::Infix(Box::new(InfixExpression {
-                    lhs: Expression { kind: lhs.to_expression_kind(), location: *location },
-                    operator: Located::from(*location, op.operator_to_binary_op_kind_helper()),
-                    rhs: Expression { kind: rhs.to_expression_kind(), location: *location },
-                }))
-            }
-            UnresolvedTypeExpression::Negation(rhs, location) => {
-                ExpressionKind::Prefix(Box::new(PrefixExpression {
-                    operator: UnaryOp::Minus,
-                    rhs: Expression { kind: rhs.to_expression_kind(), location: *location },
-                }))
-            }
-            UnresolvedTypeExpression::AsTraitPath(path) => {
-                ExpressionKind::AsTraitPath(Box::new(*path.clone()))
-            }
         }
     }
 

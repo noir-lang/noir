@@ -1,7 +1,10 @@
 //! Tests for associated types and associated constants in traits.
 //! Validates accessing, computing with, and constraining associated items.
 
-use crate::tests::{assert_no_errors, check_errors, check_monomorphization_error};
+use crate::{
+    test_utils::get_monomorphized,
+    tests::{assert_no_errors, check_errors, check_monomorphization_error},
+};
 
 #[test]
 fn passes_trait_with_associated_number_to_generic_function() {
@@ -714,8 +717,22 @@ fn associated_type_mismatch_across_traits() {
 }
 
 #[test]
+fn associated_constants_of_one_trait_at_two_generic_arguments_are_distinguished() {
+    let src = r#"
+        pub trait Tr<let X: u32> { let N: u32; }
+
+        pub fn g<T>(xs: [Field; <T as Tr<1>>::N]) where T: Tr<1>, T: Tr<2> {
+            let _ys: [Field; <T as Tr<2>>::N] = xs;
+                                                ^^ Expected type [Field; <T as Tr<2>>::N], found type [Field; <T as Tr<1>>::N]
+        }
+
+        fn main() {}
+    "#;
+    check_errors(src);
+}
+
+#[test]
 fn associated_type_mismatch_across_modules() {
-    // Error message is confusing here but it is an improvement over no error
     let src = r#"
         pub mod one {
             pub trait Eggs {
@@ -733,7 +750,7 @@ fn associated_type_mismatch_across_modules() {
 
         pub fn mix<T: one::Eggs + two::Eggs>() {
             T::take(T::give());
-                    ^^^^^^^^^ Expected type <T as Eggs>::Item, found type <T as Eggs>::Item
+                    ^^^^^^^^^ Expected type <T as two::Eggs>::Item, found type <T as one::Eggs>::Item
         }
 
         fn main() {}
@@ -753,9 +770,11 @@ fn associated_type_mismatch_with_inheritance() {
     pub trait Qux: Foo {
         type Baz;
         fn qux(x: Self::Baz) -> Self::Baz {
+                                ^^^^^^^^^ expected type Self::Baz, found type Self::Bar
+                                ~~~~~~~~~ expected Self::Baz because of return type
             <Self as Foo>::foo(x)
-             ^^^^^^^^^^^ No matching impl found for `Self: Foo<Bar = Self::Baz>`
-             ~~~~~~~~~~~ No impl for `Self: Foo<Bar = Self::Baz>`
+                               ^ Expected type Self::Bar, found type Self::Baz
+            ~~~~~~~~~~~~~~~~~~~~~ Self::Bar returned here
         }
     }
 
@@ -1113,7 +1132,7 @@ fn associated_constant_direct_access_no_impl_multiple_traits() {
 }
 
 #[test]
-fn nonexistent_associated_item_still_unresolved() {
+fn nonexistent_associated_item_errors() {
     let src = r#"
     trait MyTrait {
         let N: u32;
@@ -1124,7 +1143,8 @@ fn nonexistent_associated_item_still_unresolved() {
     }
     fn main() {
         let _: u32 = Foo::DoesNotExist;
-                          ^^^^^^^^^^^^ Could not resolve 'DoesNotExist' in path
+                          ^^^^^^^^^^^^ no associated item named `DoesNotExist` found for `Foo`
+                          ~~~~~~~~~~~~ a path can only name an associated type, constant or function of `Foo`
     }
     "#;
     check_errors(src);
@@ -1361,7 +1381,7 @@ fn associated_type_accessed_through_self_in_trait_impl_method() {
     check_errors(src);
 }
 
-/// TODO(https://github.com/noir-lang/noir/issues/11376): Switch to assert no errors once resolved
+/// Regression test for https://github.com/noir-lang/noir/issues/11376.
 #[test]
 fn fully_qualified_nested_associated_type() {
     let src = "
@@ -1371,8 +1391,29 @@ fn fully_qualified_nested_associated_type() {
 
     impl<T> Result for T where T: Foo {
         type Output = <T::Bar as HasQux>::Qux;
-                                 ^^^^^^ No matching impl found for `<T as Foo>::Bar: HasQux<Qux = _>`
-                                 ~~~~~~ No impl for `<T as Foo>::Bar: HasQux<Qux = _>`
+    }
+    fn main() {}
+    ";
+    assert_no_errors(src);
+}
+
+/// A bound implied by one item's where clause does not carry over to another item, even one that
+/// shares its generics. A sibling method writing that bound itself is not told it is redundant,
+/// and writing it a second time still is.
+#[test]
+fn implied_associated_type_bound_stays_with_the_item_that_implies_it() {
+    let src = "
+    trait HasQux {}
+    trait Foo { type Bar: HasQux; }
+
+    pub struct S<T, U> { t: T, u: U }
+
+    impl<T, U> S<T, U> {
+        pub fn implies() where T: Foo<Bar = U> {}
+
+        pub fn restates() where U: HasQux, U: HasQux {}
+                                              ^^^^^^ Constraint for `U: HasQux` is not needed, another matching impl is already in scope
+                                              ~~~~~~ Unnecessary trait constraint in where clause
     }
     fn main() {}
     ";
@@ -1693,37 +1734,6 @@ fn numeric_generic_in_associated_constant_with_arithmetic() {
 
     fn main() {
         assert(get_storage_size::<DoubleArray<5>>() == 10);
-    }
-    "#;
-    assert_no_errors(src);
-}
-
-#[test]
-fn associated_type_in_generic_impl() {
-    let src = r#"
-    trait Mappable {
-        type Item;
-        fn first(self) -> Self::Item;
-    }
-
-    struct List<T> {
-        head: T,
-    }
-
-    impl<T> Mappable for List<T> {
-        type Item = T;
-        fn first(self) -> Self::Item {
-            self.head
-        }
-    }
-
-    fn get_head<T>(list: List<T>) -> T {
-        list.first()
-    }
-
-    fn main() {
-        let l = List { head: 42 as Field };
-        assert(get_head(l) == 42);
     }
     "#;
     assert_no_errors(src);
@@ -2276,10 +2286,11 @@ fn fully_generic_object_projection_uses_assumed_impl() {
     assert_no_errors(src);
 }
 
-/// When the object type still contains an unbound type variable, a real impl and an assumed
-/// impl that bind it differently are genuinely ambiguous: neither discharges the other.
+/// When the object type still contains an unbound type variable, a real impl and an assumed impl
+/// may bind it differently. As in Rust, the single assumed impl is selected, so `_` becomes `T`
+/// and the projection stays `<Wrapper<T> as Foo>::Bar` rather than the real impl's `u8`.
 #[test]
-fn ambiguous_impl_with_unbound_type_variable_still_errors() {
+fn assumed_impl_is_selected_over_real_impl_for_unbound_type_variable() {
     let src = r#"
     trait Foo {
         type Bar;
@@ -2293,7 +2304,35 @@ fn ambiguous_impl_with_unbound_type_variable_still_errors() {
         type Bar = u8;
     }
 
-    pub fn f() where Wrapper<u16>: Foo {
+    pub fn f<T>() where Wrapper<T>: Foo {
+        let _x: <Wrapper<_> as Foo>::Bar = 0;
+                                           ^ Expected type <Wrapper<T> as Foo>::Bar, found type Field
+    }
+
+    fn main() {
+        let _ = Wrapper { val: 1 };
+    }
+    "#;
+    check_errors(src);
+}
+
+/// Two assumed impls that bind an unbound type variable differently are ambiguous.
+#[test]
+fn ambiguous_assumed_impls_with_unbound_type_variable_still_error() {
+    let src = r#"
+    trait Foo {
+        type Bar;
+    }
+
+    struct Wrapper<T> {
+        val: T,
+    }
+
+    impl Foo for Wrapper<u32> {
+        type Bar = u8;
+    }
+
+    pub fn f<T, U>() where Wrapper<T>: Foo, Wrapper<U>: Foo {
         let _x: <Wrapper<_> as Foo>::Bar = 0;
                                ^^^ Multiple trait impls match the object type `Wrapper<_>`
                                ~~~ Ambiguous impl
@@ -2664,16 +2703,11 @@ fn explicit_type_mismatch_at_trait_method_call_with_non_unit_associated_constant
 
 /// Regression test for https://github.com/noir-lang/noir/issues/9430.
 /// Variant where the leaf impl's associated constant is `0`. Eager resolution
-/// binds `<T as Serialize>::N` to `0`, so the impl method's instantiated
-/// return type contains `(N * 0)` rather than the unbound-`_assoc * N` shape
-/// the original bug exposed. The user's `[u32; 0]` annotation does not
-/// simplify against `[u32; (N * 0)]` (the canonicaliser does not currently
-/// reduce `X * 0` to `0`), but the error is precise about which factor came
-/// from the impl, which is the property we want to lock in: a wrong but
-/// associated-constant-aware error rather than a silent acceptance based on
-/// guessing `<T as Serialize>::N = 1`.
+/// binds `<T as Serialize>::N` to `0`, so the impl method's instantiated return
+/// type is `[u32; (N * 0)]`, which the canonicalizer reduces to `[u32; 0]` and
+/// unifies with the user's `[u32; 0]` annotation.
 #[test]
-fn explicit_type_mismatch_at_trait_method_call_with_zero_associated_constant() {
+fn explicit_type_at_trait_method_call_with_zero_associated_constant() {
     let src = r#"
     trait Serialize {
         let N: u32;
@@ -2706,14 +2740,74 @@ fn explicit_type_mismatch_at_trait_method_call_with_zero_associated_constant() {
 
         fn serialize(self) -> [u32; Self::N] {
             let _: [u32; 0] = self.value.serialize();
-                              ^^^^^^^^^^^^^^^^^^^^^^ Expected type [u32; 0], found type [u32; (N * 0)]
             [0; Self::N]
         }
     }
 
     fn main() {}
     "#;
-    check_errors(src);
+    assert_no_errors(src);
+}
+
+/// The associated type a path call returns is decided by a trait constraint. That constraint is
+/// solved when the result's type is needed, so the result can be used right away.
+#[test]
+fn associated_type_returned_by_path_call_is_known_when_the_result_is_used() {
+    let src = r#"
+    pub trait Tr {
+        type Out;
+        fn mk() -> Self::Out;
+        fn mk2(self) -> Self::Out;
+    }
+
+    pub struct K {}
+    impl Tr for K {
+        type Out = (u8, u16);
+        fn mk() -> (u8, u16) { (1, 2) }
+        fn mk2(self) -> (u8, u16) { (3, 4) }
+    }
+
+    pub struct G<let N: u32> {}
+    impl<let N: u32> Tr for G<N> {
+        type Out = [u8; N];
+        fn mk() -> [u8; N] { [5; N] }
+        fn mk2(self) -> [u8; N] { [6; N] }
+    }
+
+    trait Size { fn size(self) -> u32; }
+    impl<let N: u32> Size for [u8; N] { fn size(self) -> u32 { N } }
+
+    pub struct B {}
+    impl Tr for B {
+        type Out = bool;
+        fn mk() -> bool { true }
+        fn mk2(self) -> bool { true }
+    }
+
+    fn bt<T: Tr>() -> T::Out { T::mk() }
+
+    fn bound_with_associated_type<T: Tr<Out = (u8, u16)>>(t: T) -> u16 { Tr::mk2(t).1 }
+
+    fn main() {
+        let _: u16 = <K as Tr>::mk().1;
+        let a = <K as Tr>::mk();
+        let _: u16 = a.1;
+        let _: u16 = Tr::mk2(K {}).1;
+        let _: u16 = bt::<K>().1;
+        let _: u32 = <G<3> as Tr>::mk().size();
+        let _: u8 = <G<3> as Tr>::mk()[0];
+        let _: u32 = Tr::mk2(G::<3> {}).size();
+        let _: u16 = bound_with_associated_type(K {});
+        let f = <K as Tr>::mk;
+        let _: u16 = f().1;
+        let mut b = <G<3> as Tr>::mk();
+        b[0] = 1;
+        let (_, c) = <K as Tr>::mk();
+        let _: u16 = c;
+        let _: u8 = <B as Tr>::mk() as u8;
+    }
+    "#;
+    assert_no_errors(src);
 }
 
 #[test]
@@ -2783,20 +2877,6 @@ fn duplicate_trait_function_is_an_error() {
         fn SomeFunc();
            ^^^^^^^^ Duplicate definitions of trait associated item with name SomeFunc found
            ~~~~~~~~ Second definition found here
-    }
-    "#;
-    check_errors(src);
-}
-
-#[test]
-fn duplicate_trait_associated_constant_is_an_error() {
-    let src = r#"
-    pub trait MyTrait {
-        let SomeConst: u32;
-            ~~~~~~~~~ First definition found here
-        let SomeConst: Field;
-            ^^^^^^^^^ Duplicate definitions of trait associated item with name SomeConst found
-            ~~~~~~~~~ Second definition found here
     }
     "#;
     check_errors(src);
@@ -2901,21 +2981,6 @@ fn trait_function_and_associated_type_with_same_name_is_an_error() {
 }
 
 #[test]
-fn trait_associated_constant_and_function_name_clash() {
-    let src = r#"
-    pub trait Foo {
-        let N: u32;
-            ~ First definition found here
-
-        fn N() {}
-           ^ Duplicate definitions of trait associated item with name N found
-           ~ Second definition found here
-    }
-    "#;
-    check_errors(src);
-}
-
-#[test]
 fn resolves_associated_constant_shorthand_on_generic_trait() {
     let src = r#"
     trait Foo<T> {
@@ -2958,6 +3023,37 @@ fn associated_constant_shorthand_on_generic_trait_is_ambiguous_with_multiple_imp
         let _: u32 = Bar::CONST;
                           ^^^^^ Multiple `impl`s of `Foo` apply to `Bar`
     }
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn associated_constant_shorthand_on_generic_impl_uses_the_type_arguments() {
+    let src = r#"
+    pub trait Tr<let M: u32> { let C: u32; }
+    pub struct G<let N: u32> {}
+    impl<let N: u32> Tr<N> for G<N> { let C: u32 = N * 10; }
+    fn main() -> pub u32 { G::<7>::C }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        70
+    }
+    ");
+}
+
+#[test]
+fn associated_constant_shorthand_on_generic_impl_is_ambiguous_with_another_impl() {
+    let src = r#"
+    pub trait Tr<let M: u32> { let C: u32; }
+    pub struct G<let N: u32> {}
+    impl<let N: u32> Tr<N> for G<N> { let C: u32 = N * 10; }
+                               ~~~~ candidate `Tr<N>` defined here
+    impl Tr<5> for G<7> { let C: u32 = 1; }
+                   ~~~~ candidate `Tr<5>` defined here
+    fn main() -> pub u32 { G::<7>::C }
+                                   ^ Multiple `impl`s of `Tr` apply to `G<7>`
     "#;
     check_errors(src);
 }
@@ -3047,4 +3143,1226 @@ fn associated_type_bound_is_assumed_in_trait_default_method() {
     fn main() {}
     ";
     assert_no_errors(src);
+}
+
+// Two `where` bounds naming one trait at different ordered generics — `T: Foo<u8>` and
+// `T: Foo<u32>` — are distinct bounds, each carrying its own associated types. The assumed
+// trait-impl entry the compiler records for one must stay untouched when the other is
+// registered, so a projection through either reads the associated type its own bound states.
+
+#[test]
+fn sibling_bounds_on_one_trait_keep_their_own_associated_types() {
+    // `<T as Foo<u8>>::Assoc` is `u8`. If registering `T: M32b` — whose implied
+    // `Foo<u32, Assoc = u32>` is already satisfied by `T: M32a` — writes onto the `Foo<u8>`
+    // entry instead, the projection becomes `u32` and the body no longer type-checks.
+    let src = "
+    pub trait Foo<A> {
+        type Assoc;
+    }
+
+    pub trait M8: Foo<u8, Assoc = u8> {}
+    pub trait M32a: Foo<u32, Assoc = u32> {}
+    pub trait M32b: Foo<u32, Assoc = u32> {}
+
+    pub struct S {}
+
+    impl Foo<u8> for S {
+        type Assoc = u8;
+    }
+    impl Foo<u32> for S {
+        type Assoc = u32;
+    }
+    impl M8 for S {}
+    impl M32a for S {}
+    impl M32b for S {}
+
+    pub fn u8_assoc<T>(x: <T as Foo<u8>>::Assoc) -> u8
+    where
+        T: M8,
+        T: M32a,
+        T: M32b,
+    {
+        x
+    }
+
+    fn main() {
+        let _ = u8_assoc::<S>(7);
+    }
+    ";
+    assert_no_errors(src);
+}
+
+#[test]
+fn super_trait_bound_stays_findable_beside_a_sibling_bound_on_the_same_trait() {
+    // `T: M8` supplies `Foo<u8, Assoc = u8>`. The blanket impl satisfies the `Foo<u32>` bound
+    // beside it, so registering that bound reconciles rather than pushing a new entry; it must
+    // reconcile into a `Foo<u32>` entry and leave `Foo<u8>`'s findable by `Foo::<u8>::get`.
+    let src = "
+    pub trait Foo<A> {
+        type Assoc;
+        fn get(self) -> Self::Assoc;
+    }
+
+    impl<U> Foo<u32> for U {
+        type Assoc = u32;
+
+        fn get(self) -> u32 {
+            4294967295
+        }
+    }
+
+    pub trait M8: Foo<u8, Assoc = u8> {}
+
+    pub struct S {}
+
+    impl Foo<u8> for S {
+        type Assoc = u8;
+
+        fn get(self) -> u8 {
+            7
+        }
+    }
+    impl M8 for S {}
+
+    pub fn f<T>(x: T) -> u8
+    where
+        T: M8,
+        T: Foo<u32, Assoc = u32>,
+    {
+        Foo::<u8>::get(x)
+    }
+
+    fn main() {
+        let _ = f(S {});
+    }
+    ";
+    assert_no_errors(src);
+}
+
+#[test]
+fn repeating_a_bound_does_not_change_a_sibling_bounds_associated_type() {
+    // The repeated `T: Foo<u8, Assoc = u8>` is satisfied by the bound above it, so it is
+    // reconciled into an existing entry. That entry must be the `Foo<u8>` one, not the
+    // `Foo<u32>` one listed first, which `Foo::<u32>::get` still reads.
+    let src = "
+    pub trait Foo<A> {
+        type Assoc;
+        fn get(self) -> Self::Assoc;
+    }
+
+    pub struct S {}
+
+    impl Foo<u32> for S {
+        type Assoc = u32;
+
+        fn get(self) -> u32 {
+            4294967295
+        }
+    }
+    impl Foo<u8> for S {
+        type Assoc = u8;
+
+        fn get(self) -> u8 {
+            7
+        }
+    }
+
+    pub fn f<T>(x: T) -> u32
+    where
+        T: Foo<u32, Assoc = u32>,
+        T: Foo<u8, Assoc = u8>,
+        T: Foo<u8, Assoc = u8>,
+    {
+        Foo::<u32>::get(x)
+    }
+
+    fn main() {
+        let _ = f(S {});
+    }
+    ";
+    assert_no_errors(src);
+}
+
+#[test]
+fn sibling_bound_on_one_trait_is_rejected_when_it_makes_the_body_ill_typed() {
+    // The counterpart of the test above: `f` promises `u8` but returns `<T as Foo<u32>>::Assoc`,
+    // which is `u32`. Collapsing the repeated `Foo<u8>` bound onto the `Foo<u32>` entry would
+    // rebind that projection to `u8` and let this ill-typed program through `nargo check`.
+    let src = r#"
+    pub trait Foo<A> {
+        type Assoc;
+        fn get(self) -> Self::Assoc;
+    }
+
+    pub struct S {}
+
+    impl Foo<u32> for S {
+        type Assoc = u32;
+
+        fn get(self) -> u32 {
+            4294967295
+        }
+    }
+    impl Foo<u8> for S {
+        type Assoc = u8;
+
+        fn get(self) -> u8 {
+            7
+        }
+    }
+
+    pub fn f<T>(x: T) -> u8
+    where
+        T: Foo<u32, Assoc = u32>,
+        T: Foo<u8, Assoc = u8>,
+        T: Foo<u8, Assoc = u8>,
+    {
+        Foo::<u32>::get(x)
+        ^^^^^^^^^^^^^^^ No matching impl found for `T: Foo<u32, Assoc = u8>`
+        ~~~~~~~~~~~~~~~ No impl for `T: Foo<u32, Assoc = u8>`
+    }
+
+    fn main() {
+        let _ = f(S {});
+    }
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn sibling_bounds_on_one_trait_without_an_overlapping_impl() {
+    // Control for the tests above: here neither `Foo<u32>` bound is satisfiable at registration
+    // time, so no reconciliation is attempted at all and two entries are pushed. This shape
+    // must keep compiling however the reconciliation path changes.
+    let src = "
+    pub trait Foo<A> {
+        type Assoc;
+        fn get(self) -> Self::Assoc;
+    }
+
+    pub trait M8: Foo<u8, Assoc = u8> {}
+
+    pub struct S {}
+
+    impl Foo<u8> for S {
+        type Assoc = u8;
+
+        fn get(self) -> u8 {
+            7
+        }
+    }
+    impl Foo<u32> for S {
+        type Assoc = u32;
+
+        fn get(self) -> u32 {
+            4294967295
+        }
+    }
+    impl M8 for S {}
+
+    pub fn f<T>(x: T) -> u8
+    where
+        T: M8,
+        T: Foo<u32, Assoc = u32>,
+    {
+        Foo::<u8>::get(x)
+    }
+
+    fn main() {
+        let _ = f(S {});
+    }
+    ";
+    assert_no_errors(src);
+}
+
+#[test]
+fn comptime_self_associated_constant_uses_impl_generics() {
+    let src = r#"
+    pub trait Trait {
+        let N: u32;
+
+        fn foo() -> u32;
+    }
+
+    struct Foo<let A: u32, let B: u32> {}
+
+    impl<let A: u32, let B: u32> Trait for Foo<A, B> {
+        let N: u32 = A + B;
+
+        fn foo() -> u32 {
+            Self::N
+        }
+    }
+
+    fn main() {
+        comptime {
+            assert_eq(Foo::<10, 20>::foo(), 30);
+        }
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+#[test]
+fn comptime_as_trait_associated_constant_uses_function_generics() {
+    let src = r#"
+    pub trait Trait {
+        let N: u32;
+    }
+
+    struct Foo<let A: u32> {}
+
+    impl<let A: u32> Trait for Foo<A> {
+        let N: u32 = A * 2;
+    }
+
+    fn double<let M: u32>() -> u32 {
+        <Foo<M> as Trait>::N
+    }
+
+    fn main() {
+        comptime {
+            assert_eq(double::<3>(), 6);
+        }
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+#[test]
+fn associated_type_bound_mentioning_self_is_checked_for_each_impl() {
+    let src = r#"
+    trait Conv<T> {}
+    trait Foo {
+        type Out: Conv<Self>;
+    }
+    pub struct A {}
+    pub struct S {}
+    pub struct W {}
+    impl Conv<W> for A {}
+    impl Foo for W {
+        type Out = A;
+    }
+    impl Foo for S {
+        type Out = A;
+             ^^^ No matching impl found for `A: Conv<S>`
+             ~~~ No impl for `A: Conv<S>`
+    }
+    fn main() {}
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn associated_type_bound_mentioning_trait_generic_is_checked_with_impl_arguments() {
+    let src = r#"
+    trait Bound<T> {}
+    trait Foo<T> {
+        type Output: Bound<T>;
+    }
+    pub struct Out {}
+    pub struct MyType {}
+    impl Bound<u32> for Out {}
+    impl Foo<u32> for MyType {
+        type Output = Out;
+    }
+    fn main() {}
+    "#;
+    assert_no_errors(src);
+}
+
+#[test]
+fn associated_type_bound_mentioning_self_is_assumed_for_the_bounded_type() {
+    let src = r#"
+    trait Conv<T> {
+        fn conv(self) -> Field;
+    }
+    trait Foo {
+        type Out: Conv<Self>;
+    }
+    pub struct Item {}
+    pub struct Wide {}
+    impl Conv<Wide> for Item {
+        fn conv(self) -> Field { 1 }
+    }
+    impl Foo for Wide {
+        type Out = Item;
+    }
+    fn needs_conv<X, O: Conv<X>>(o: O) -> Field {
+        o.conv()
+    }
+    pub fn run<X: Foo>(o: X::Out) -> Field {
+        needs_conv::<X, X::Out>(o)
+    }
+    pub fn pin<X: Foo>(o: X::Out) -> Field {
+        needs_conv::<Wide, X::Out>(o)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^ No matching impl found for `<X as Foo>::Out: Conv<Wide>`
+        ~~~~~~~~~~~~~~~~~~~~~~~~~~ No impl for `<X as Foo>::Out: Conv<Wide>`
+    }
+    fn main() {}
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn associated_type_bound_mentioning_self_dispatches_per_bounded_type() {
+    let src = r#"
+    trait Conv<T> {
+        fn conv(self) -> Field;
+    }
+    trait Foo {
+        type Out: Conv<Self>;
+    }
+    struct A {
+        v: Field,
+    }
+    struct B {
+        v: Field,
+    }
+    struct S {}
+    struct W {}
+    impl Conv<W> for B {
+        fn conv(self) -> Field {
+            self.v
+        }
+    }
+    impl Conv<S> for A {
+        fn conv(self) -> Field {
+            assert(self.v != 100);
+            self.v
+        }
+    }
+    impl Conv<W> for A {
+        fn conv(self) -> Field {
+            self.v
+        }
+    }
+    impl Foo for W {
+        type Out = B;
+    }
+    impl Foo for S {
+        type Out = A;
+    }
+    fn run<X: Foo>(_x: X, o: X::Out) -> Field {
+        o.conv()
+    }
+    fn main(v: Field) -> pub Field {
+        run(W {}, B { v: 0 }) + run(S {}, A { v })
+    }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0(v$l0: Field) -> pub Field {
+        (run$f1({
+            ()
+        }, {
+            let v$l1 = 0;
+            (v$l1)
+        }) + run$f2({
+            ()
+        }, {
+            let v$l2 = v$l0;
+            (v$l2)
+        }))
+    }
+    fn run$f1(_x$l3: (), o$l4: (Field,)) -> Field {
+        conv$f3(o$l4)
+    }
+    fn run$f2(_x$l5: (), o$l6: (Field,)) -> Field {
+        conv$f4(o$l6)
+    }
+    fn conv$f3(self$l7: (Field,)) -> Field {
+        self$l7.0
+    }
+    fn conv$f4(self$l8: (Field,)) -> Field {
+        assert((self$l8.0 != 100));;
+        self$l8.0
+    }
+    ");
+}
+
+#[test]
+fn impl_method_matches_bound_on_associated_type_of_another_bound() {
+    let src = "
+    trait Bar { type T; }
+    trait Baz { type U; }
+    trait Foo { fn foo<B>(b: B) where B: Bar, <B as Bar>::T: Baz; }
+    impl Foo for Field { fn foo<B>(_: B) where B: Bar, <B as Bar>::T: Baz {} }
+    fn main() {}
+    ";
+    assert_no_errors(src);
+}
+
+#[test]
+fn impl_method_matches_bound_on_associated_type_of_a_later_bound() {
+    let src = "
+    trait Bar { type T; }
+    trait Baz { type U; }
+    trait Foo { fn foo<B>(b: B) where <B as Bar>::T: Baz, B: Bar; }
+    impl Foo for Field { fn foo<B>(_: B) where <B as Bar>::T: Baz, B: Bar {} }
+    fn main() {}
+    ";
+    assert_no_errors(src);
+}
+
+#[test]
+fn impl_method_matches_bound_with_associated_type_of_another_bound_as_argument() {
+    let src = "
+    trait Bar { type T; }
+    trait Qux<X> { type U; }
+    trait Foo { fn foo<B, C>(b: B, c: C) where B: Bar, C: Qux<<B as Bar>::T>; }
+    impl Foo for Field { fn foo<B, C>(_: B, _: C) where B: Bar, C: Qux<<B as Bar>::T> {} }
+    fn main() {}
+    ";
+    assert_no_errors(src);
+}
+
+#[test]
+fn impl_method_pinning_associated_type_of_another_bound_is_stricter_than_trait() {
+    let src = "
+    trait Bar { type T; }
+    trait Baz { type U; }
+    trait Foo { fn foo<B>(b: B) where B: Bar, <B as Bar>::T: Baz; }
+                   ~~~ definition of `foo` from trait
+    impl Foo for Field { fn foo<B>(_: B) where B: Bar, <B as Bar>::T: Baz<U = u8> {} }
+                                                                      ^^^ impl has stricter requirements than trait
+                                                                      ~~~ impl has extra requirement `<B as Bar>::T: Baz<U = u8>`
+    fn main() {}
+    ";
+    check_errors(src);
+}
+
+#[test]
+fn impl_used_before_it_is_finished_needs_its_where_clause() {
+    let src = r#"
+    trait B {}
+    trait C { type T; }
+    pub struct W {}
+    pub struct S {}
+    impl C for S { type T = <W as C>::T; }
+                                  ^ No matching impl found for `W: B`
+                                  ~ No impl for `W: B`
+    impl C for W where W: B { type T = u8; }
+                          ^ No matching impl found for `W: B`
+                          ~ No impl for `W: B`
+    fn main() {}
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn impl_used_before_it_is_finished_applies_when_its_where_clause_holds() {
+    let src = r#"
+    trait B {}
+    trait C { let N: u32; }
+    pub struct W {}
+    pub struct S {}
+    impl C for S { let N: u32 = <W as C>::N; }
+    impl C for W where W: B { let N: u32 = 5; }
+    impl B for W {}
+    fn main() -> pub u32 { <S as C>::N }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        5
+    }
+    ");
+}
+
+#[test]
+fn associated_constant_shorthand_on_generic_impl_of_non_generic_trait_uses_the_type_arguments() {
+    let src = r#"
+    pub trait Tr { let C: u32; }
+    pub struct G<let N: u32> {}
+    impl<let N: u32> Tr for G<N> { let C: u32 = N * 10; }
+    fn main() -> pub u32 { G::<7>::C }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        70
+    }
+    ");
+}
+
+#[test]
+fn associated_constant_shorthand_inside_generic_impl_uses_its_own_type_arguments() {
+    let src = r#"
+    pub trait HasBits { let BITS: u32; fn bits_of_eight() -> u32; }
+    pub struct UInt<let N: u32> {}
+    impl<let N: u32> HasBits for UInt<N> {
+        let BITS: u32 = N;
+        fn bits_of_eight() -> u32 { UInt::<8>::BITS }
+    }
+    fn main() -> pub u32 { UInt::<16>::bits_of_eight() }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        bits_of_eight$f1()
+    }
+    fn bits_of_eight$f1() -> u32 {
+        8
+    }
+    ");
+}
+
+#[test]
+fn associated_constant_shorthand_inside_generic_impl_uses_its_own_type_arguments_at_comptime() {
+    let src = r#"
+    pub trait HasBits { let BITS: u32; fn bits_of_eight() -> u32; }
+    pub struct UInt<let N: u32> {}
+    impl<let N: u32> HasBits for UInt<N> {
+        let BITS: u32 = N;
+        fn bits_of_eight() -> u32 { UInt::<8>::BITS }
+    }
+    fn main() -> pub u32 { comptime { UInt::<16>::bits_of_eight() } }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        8
+    }
+    ");
+}
+
+#[test]
+fn associated_constant_type_path_inside_generic_impl_uses_its_own_type_arguments() {
+    let src = r#"
+    pub trait HasBits { let BITS: u32; fn bits_of_eight() -> u32; }
+    pub struct UInt<let N: u32> {}
+    impl<let N: u32> HasBits for UInt<N> {
+        let BITS: u32 = N;
+        fn bits_of_eight() -> u32 { <UInt<8>>::BITS }
+    }
+    fn main() -> pub u32 { UInt::<16>::bits_of_eight() }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        bits_of_eight$f1()
+    }
+    fn bits_of_eight$f1() -> u32 {
+        8
+    }
+    ");
+}
+
+#[test]
+fn associated_constant_type_path_inside_generic_impl_uses_its_own_type_arguments_at_comptime() {
+    let src = r#"
+    pub trait HasBits { let BITS: u32; fn bits_of_eight() -> u32; }
+    pub struct UInt<let N: u32> {}
+    impl<let N: u32> HasBits for UInt<N> {
+        let BITS: u32 = N;
+        fn bits_of_eight() -> u32 { <UInt<8>>::BITS }
+    }
+    fn main() -> pub u32 { comptime { UInt::<16>::bits_of_eight() } }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        8
+    }
+    ");
+}
+
+#[test]
+fn associated_constant_type_path_of_generic_impl_outside_the_impl() {
+    let src = r#"
+    pub trait HasBits { let BITS: u32; }
+    pub struct UInt<let N: u32> {}
+    impl<let N: u32> HasBits for UInt<N> {
+        let BITS: u32 = N;
+    }
+    fn bits<let M: u32>() -> u32 { <UInt<M>>::BITS }
+    fn main() -> pub u32 { <UInt<11>>::BITS + bits::<5>() }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        (11 + bits$f1())
+    }
+    fn bits$f1() -> u32 {
+        5
+    }
+    ");
+}
+
+/// An associated type a call returns can already be known to be numeric (through `a + 1`) when a
+/// method is called on it, and the call's constraint still decides which numeric type it is.
+#[test]
+fn numeric_associated_type_result_is_known_when_a_method_is_called_on_it() {
+    let src = r#"
+    pub trait Tr { type Out; fn mk() -> Self::Out; }
+    pub struct K {}
+    impl Tr for K { type Out = u8; fn mk() -> u8 { 7 } }
+    fn make<T: Tr>() -> T::Out { T::mk() }
+    trait Byte { fn tag(self) -> u32; }
+    impl Byte for u8 { fn tag(self) -> u32 { self as u32 } }
+    trait Word { fn tag(self) -> u32; }
+    impl Word for u16 { fn tag(self) -> u32 { self as u32 } }
+    fn main() {
+        let a = make::<K>();
+        let _ = a + 1;
+        let _: u32 = a.tag();
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+/// When the call already says which impl it uses (`make::<K>()`, `<K as Tr>::mk()`), its
+/// associated type is that impl's from the start, so a mismatch is reported as one.
+#[test]
+fn associated_type_of_a_fully_known_trait_is_the_impls_at_the_call() {
+    let src = r#"
+    pub trait Tr { type Out; fn mk() -> Self::Out; }
+    pub struct K {}
+    impl Tr for K { type Out = u8; fn mk() -> u8 { 7 } }
+    fn make<T: Tr>() -> T::Out { T::mk() }
+    fn main() {
+        let _a: u16 = make::<K>();
+                      ^^^^^^^^^^^ Expected type u16, found type u8
+        let _b: u16 = <K as Tr>::mk();
+                      ^^^^^^^^^^^^^^^ Expected type u16, found type u8
+    }
+    "#;
+    check_errors(src);
+}
+
+/// `K: Tr<_>` has two candidates here: `Tr<u8>`, and `Tr<T>` for any `T: Foo`. Whether the second
+/// applies isn't known when the call is checked, so no impl is chosen for it then, and the
+/// annotation that follows picks `Tr<u16>`.
+#[test]
+fn method_call_keeps_trait_argument_open_while_an_impl_where_clause_is_undecided() {
+    let src = r#"
+    trait Foo { fn make() -> Self; }
+    impl Foo for u16 { fn make() -> u16 { 2 } }
+
+    trait Tr<T> { fn mk(self) -> T; }
+    pub struct K {}
+    impl Tr<u8> for K { fn mk(self) -> u8 { 1 } }
+    impl<T> Tr<T> for K where T: Foo { fn mk(self) -> T { T::make() } }
+
+    fn main() {
+        let x = K {}.mk();
+        let _y: u16 = x;
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+#[test]
+fn path_call_keeps_trait_argument_open_while_an_impl_where_clause_is_undecided() {
+    let src = r#"
+    trait Foo { fn make() -> Self; }
+    impl Foo for u16 { fn make() -> u16 { 2 } }
+
+    trait Tr<T> { fn mk(self) -> T; }
+    pub struct K {}
+    impl Tr<u8> for K { fn mk(self) -> u8 { 1 } }
+    impl<T> Tr<T> for K where T: Foo { fn mk(self) -> T { T::make() } }
+
+    fn main() {
+        let x = Tr::mk(K {});
+        let _y: u16 = x;
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+/// Nothing decides between `Tr<u8>` and `Tr<T> where T: Foo`, so the call needs an annotation,
+/// as in Rust (E0283). Choosing `Tr<u8>` because it is the only impl whose where clause is known
+/// to hold would make the choice depend on the order constraints are checked in.
+#[test]
+fn method_call_with_an_undecided_where_clause_needs_an_annotation() {
+    let src = r#"
+    trait Foo { fn make() -> Self; }
+    impl Foo for u16 { fn make() -> u16 { 2 } }
+
+    trait Tr<T> { fn mk(self) -> T; }
+    pub struct K {}
+    impl Tr<u8> for K { fn mk(self) -> u8 { 1 } }
+    impl<T> Tr<T> for K where T: Foo { fn mk(self) -> T { T::make() } }
+
+    fn main() {
+        let _x = K {}.mk();
+                 ^^^^^^^ Object type is unknown in method call
+                 ~~~~~~~ Type must be known by this point to know which method to call
+    }
+    "#;
+    check_errors(src);
+}
+
+const IMPLS_DECIDED_BY_WHERE_CLAUSES: &str = r#"
+    trait Bar {}
+    impl Bar for u64 {}
+    trait Baz {}
+    impl Baz for u8 {}
+
+    trait Check<U> { fn check(self, u: U, y: Field); }
+    struct A {}
+    impl Check<u8> for A { fn check(self, _u: u8, y: Field) { assert(y == 1); } }
+    impl<U> Check<U> for A where U: Bar { fn check(self, _u: U, _y: Field) {} }
+
+    trait Conv<U> { fn conv(self, u: U) -> Field; }
+    struct W {}
+    impl Conv<u64> for W { fn conv(self, _u: u64) -> Field { 10 } }
+    impl<U> Conv<U> for W where U: Baz { fn conv(self, _u: U) -> Field { 20 } }
+    "#;
+
+/// `x` could be `u8` (for `impl Check<u8>`) or `u64` (for the impl whose where clause is
+/// `U: Bar`). Nothing decides between them, so neither impl is chosen for it and `x` defaults to
+/// `Field`, which neither applies to. Swapping the two statements gives the same errors.
+#[test]
+fn check_first_does_not_choose_the_impl_for_an_unannotated_integer() {
+    let main = r#"
+    fn main(y: Field) -> pub Field {
+        let x = 5;
+        A {}.check(x, y);
+        ^^^^^^^^^^ No matching impl found for `U: Bar`
+        ~~~~~~~~~~ No impl for `U: Bar`
+        W {}.conv(x)
+        ^^^^^^^^^ No matching impl found for `U: Baz`
+        ~~~~~~~~~ No impl for `U: Baz`
+    }
+    "#;
+    check_errors(&format!("{IMPLS_DECIDED_BY_WHERE_CLAUSES}{main}"));
+}
+
+#[test]
+fn conv_first_does_not_choose_the_impl_for_an_unannotated_integer() {
+    let main = r#"
+    fn main(y: Field) -> pub Field {
+        let x = 5;
+        let r = W {}.conv(x);
+                ^^^^^^^^^ No matching impl found for `U: Baz`
+                ~~~~~~~~~ No impl for `U: Baz`
+        A {}.check(x, y);
+        ^^^^^^^^^^ No matching impl found for `U: Bar`
+        ~~~~~~~~~~ No impl for `U: Bar`
+        r
+    }
+    "#;
+    check_errors(&format!("{IMPLS_DECIDED_BY_WHERE_CLAUSES}{main}"));
+}
+
+#[test]
+fn annotated_integer_chooses_the_impl_that_applies() {
+    let main = r#"
+    fn main(y: Field) -> pub Field {
+        let x: u8 = 5;
+        A {}.check(x, y);
+        let z: u64 = 5;
+        A {}.check(z, y);
+        W {}.conv(x) + W {}.conv(z)
+    }
+    "#;
+    assert_no_errors(&format!("{IMPLS_DECIDED_BY_WHERE_CLAUSES}{main}"));
+}
+
+/// A call's argument decides the trait argument (`2_u16` makes it `Tr<u16>`), and with it which
+/// impl applies and so its associated type.
+#[test]
+fn trait_argument_decided_by_a_call_argument_is_known_before_the_impl_is_chosen() {
+    let src = r#"
+    trait Foo {}
+    impl Foo for u16 {}
+    trait Tr<T> {
+        type Out;
+        fn mk(self, x: T) -> Self::Out;
+    }
+    struct K {}
+    impl Tr<u8> for K {
+        type Out = u8;
+        fn mk(self, _x: u8) -> u8 { 1 }
+    }
+    impl<T> Tr<T> for K where T: Foo {
+        type Out = bool;
+        fn mk(self, _x: T) -> bool { true }
+    }
+    fn main() {
+        let k = K {};
+        let a: bool = Tr::mk(k, 2_u16);
+        let b: u8 = Tr::mk(k, 3_u8);
+        let c: bool = k.mk(4_u16);
+        let d: u8 = k.mk(5_u8);
+        let _ = (a, b, c, d);
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+/// An impl's associated constant can name the constant of a generic impl declared after it.
+#[test]
+fn associated_constant_names_a_generic_impl_declared_later() {
+    let src = r#"
+    trait C { let N: u32; }
+    struct S {}
+    impl C for S { let N: u32 = <[u8; 3] as C>::N; }
+    impl<let M: u32> C for [u8; M] { let N: u32 = M * 2; }
+    fn main() -> pub u32 { <S as C>::N }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        6
+    }
+    ");
+}
+
+/// An impl's associated type can name the type of a generic impl declared after it, including
+/// one written in terms of that impl's generics.
+#[test]
+fn associated_type_names_a_generic_impl_declared_later() {
+    let src = r#"
+    trait C { type T; }
+    struct S {}
+    struct W<Y> {}
+    impl C for S { type T = <W<u8> as C>::T; }
+    impl<Y> C for W<Y> { type T = Y; }
+    fn main() -> pub u8 {
+        let x: <S as C>::T = 7;
+        x
+    }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u8 {
+        let x$l0 = 7;
+        x$l0
+    }
+    ");
+}
+
+/// An impl is matched only where its where clause holds, also while it isn't collected yet.
+#[test]
+fn associated_constant_of_an_impl_declared_later_needs_its_where_clause() {
+    let src = r#"
+    trait B {}
+    trait C { let N: u32; }
+    struct W {}
+    struct S {}
+    impl C for S { let N: u32 = <W as C>::N; }
+                                      ^ No matching impl found for `W: B`
+                                      ~ No impl for `W: B`
+    impl C for W where W: B { let N: u32 = 5; }
+                          ^ No matching impl found for `W: B`
+                          ~ No impl for `W: B`
+    fn main() -> pub u32 { <S as C>::N }
+    "#;
+    check_errors(src);
+}
+
+/// `W: Conv<_>` has two candidates: `Conv<[u8]>`, and `Conv<U>` where `Wb<U>: Baz`. That where
+/// clause can't be decided yet, because the only `Baz` impl has a where clause of its own on the
+/// array's element type. So no impl is chosen until the argument makes `U` an array.
+#[test]
+fn where_clause_undecided_one_level_down_waits_for_the_call_argument() {
+    let src = r#"
+    pub struct Wb<T> { t: T }
+    trait Qux {}
+    impl Qux for u8 {}
+    trait Baz {}
+    impl<V, let N: u32> Baz for Wb<[V; N]> where V: Qux {}
+    trait Conv<U> { fn conv(self, u: U) -> Field; }
+    pub struct W {}
+    impl Conv<[u8]> for W { fn conv(self, _u: [u8]) -> Field { 10 } }
+    impl<U> Conv<U> for W where Wb<U>: Baz { fn conv(self, _u: U) -> Field { 20 } }
+    fn main() -> pub Field {
+        let x: [u8; 3] = [1, 2, 3];
+        W {}.conv(x)
+    }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub Field {
+        let x$l0 = [1, 2, 3];
+        conv$f1({
+            ()
+        }, x$l0)
+    }
+    fn conv$f1(self$l1: (), _u$l2: [u8; 3]) -> Field {
+        20
+    }
+    ");
+}
+
+/// As above, but `Wb<U>: Baz` can't be decided yet because two `Baz` impls match it.
+#[test]
+fn where_clause_with_several_matching_impls_waits_for_the_call_argument() {
+    let src = r#"
+    pub struct Wb<T> { t: T }
+    trait Baz {}
+    impl Baz for Wb<u8> {}
+    impl Baz for Wb<u16> {}
+    trait Conv<U> { fn conv(self, u: U) -> Field; }
+    pub struct W {}
+    impl Conv<u64> for W { fn conv(self, _u: u64) -> Field { 10 } }
+    impl<U> Conv<U> for W where Wb<U>: Baz { fn conv(self, _u: U) -> Field { 20 } }
+    fn main() -> pub Field {
+        let x: u8 = 5;
+        W {}.conv(x)
+    }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub Field {
+        let x$l0 = 5;
+        conv$f1({
+            ()
+        }, x$l0)
+    }
+    fn conv$f1(self$l1: (), _u$l2: u8) -> Field {
+        20
+    }
+    ");
+}
+
+/// An associated constant whose value reads a global that reads another constant of the same
+/// impl. There is no cycle: `N` is `G`, which is `M`, which is `1`.
+#[test]
+fn associated_constant_reads_a_global_that_reads_another_constant_of_the_same_impl() {
+    let src = r#"
+    trait HasN { let N: u32; let M: u32; }
+    struct Foo {}
+    impl HasN for Foo {
+        let N: u32 = G;
+        let M: u32 = 1;
+    }
+    global G: u32 = <Foo as HasN>::M;
+    fn main() -> pub u32 { <Foo as HasN>::N }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        1
+    }
+    ");
+}
+
+/// A real cycle between an associated constant and a global is an error.
+#[test]
+fn associated_constant_and_global_that_read_each_other() {
+    let src = r#"
+    trait HasN { let N: u32; }
+    struct Foo {}
+    impl HasN for Foo { let N: u32 = G; }
+                                     ^ expected type, found global `G`
+    global G: u32 = <Foo as HasN>::N;
+                     ^^^^^^^^^^^ Invalid numeric generic
+                     ~~~~~~~~~~~ Expected a constant, but found `error`
+                     ^^^^^^^^^^^ Global failed to evaluate
+    fn main() -> pub u32 { <Foo as HasN>::N }
+    "#;
+    check_errors(src);
+}
+
+/// Reading one associated constant of an impl doesn't resolve its other constants first:
+/// `Bar::A` reads `Foo::B` while `Foo::A`, through `G`, reads `Bar::A`.
+#[test]
+fn reading_an_associated_constant_resolves_only_that_constant() {
+    let src = r#"
+    trait HasN { let A: u32; let B: u32; }
+    struct Bar {}
+    struct Foo {}
+    impl HasN for Bar { let A: u32 = <Foo as HasN>::B; let B: u32 = 2; }
+    impl HasN for Foo { let A: u32 = G; let B: u32 = 1; }
+    global G: u32 = <Bar as HasN>::A;
+    fn main() -> pub u32 { <Foo as HasN>::A }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        1
+    }
+    ");
+}
+
+/// A global evaluated while `Foo`'s impl is collected calls a method of `Bar`'s impl, which isn't
+/// collected yet, so its methods aren't known.
+#[test]
+fn global_calls_a_method_of_an_impl_declared_later() {
+    let src = r#"
+    trait T { let J: u32; fn f() -> u32; }
+    struct Foo {}
+    struct Bar {}
+    impl T for Foo { let J: u32 = G; fn f() -> u32 { 3 } }
+                                  ^ expected type, found global `G`
+    impl T for Bar { let J: u32 = 1; fn f() -> u32 { 5 } }
+    global G: u32 = <Bar as T>::f();
+                     ^^^^^^^^ Cannot call `f` before its trait impl is defined
+                     ~~~~~~~~ This is evaluated at compile time while trait impls are being defined. Declaring the impl earlier avoids this
+                    ^^^^^^^^^^^^^^^ Global failed to evaluate
+    fn main() -> pub u32 { <Foo as T>::J }
+    "#;
+    check_errors(src);
+}
+
+/// The same program with `Bar`'s impl declared first.
+#[test]
+fn global_calls_a_method_of_an_impl_declared_earlier() {
+    let src = r#"
+    trait T { let J: u32; fn f() -> u32; }
+    struct Foo {}
+    struct Bar {}
+    impl T for Bar { let J: u32 = 1; fn f() -> u32 { 5 } }
+    impl T for Foo { let J: u32 = G; fn f() -> u32 { 3 } }
+    global G: u32 = <Bar as T>::f();
+    fn main() -> pub u32 { <Foo as T>::J }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub u32 {
+        5
+    }
+    ");
+}
+
+/// A call returning an associated type that its impl sets to `bool` is a `bool` operand of a
+/// bitwise operator, whatever the other operand is.
+#[test]
+fn bool_associated_type_result_is_a_bitwise_operand() {
+    let src = r#"
+    trait Tr { type A; fn first(self) -> Self::A; }
+    struct S { m0: bool }
+    impl Tr for S { type A = bool; fn first(self) -> bool { self.m0 } }
+    fn g<P: Tr>(p: P) -> P::A { p.first() }
+    fn main(x: bool) -> pub bool {
+        let a = g(S { m0: x }) | false;
+        let b = false | g(S { m0: x });
+        let c = g(S { m0: x }) & true;
+        let d = g(S { m0: x }) ^ g(S { m0: x });
+        let mut e = g(S { m0: x });
+        e |= g(S { m0: x });
+        a & b & c & d & e
+    }
+    "#;
+    assert_no_errors(src);
+}
+
+/// A call returning an associated type that its impl sets to `bool` is still not a valid operand of
+/// an operator `bool` doesn't support.
+#[test]
+fn bool_associated_type_result_is_not_a_shift_operand() {
+    let src = r#"
+    trait Tr { type A; fn first(self) -> Self::A; }
+    struct S { m0: bool }
+    impl Tr for S { type A = bool; fn first(self) -> bool { self.m0 } }
+    fn g<P: Tr>(p: P) -> P::A { p.first() }
+    fn main(x: bool) -> pub bool {
+        g(S { m0: x }) << false
+        ^^^^^^^^^^^^^^^^^^^^^^^ No implementation for `bool << bool`
+    }
+    "#;
+    check_errors(src);
+}
+
+/// `g` leaves `x.foo()` to be resolved at monomorphization. Searching for the `Foo` impl solves
+/// `U` through the where clause of the `Conv<W>` impl, so `U` in the body of `foo` is `Field`.
+#[test]
+fn impl_generic_solved_through_a_nested_where_clause_at_monomorphization() {
+    let src = r#"
+    pub struct Wrap<V> {}
+
+    trait Mk {
+        type Out;
+        fn mk() -> Self::Out;
+    }
+
+    impl Mk for u8 {
+        type Out = Field;
+        fn mk() -> Field {
+            7
+        }
+    }
+
+    trait Conv<W> {
+        fn conv(self) -> W;
+    }
+
+    impl<V, W> Conv<W> for Wrap<V> where V: Mk<Out = W> {
+        fn conv(self) -> W {
+            V::mk()
+        }
+    }
+
+    trait Getter {
+        type Out;
+    }
+
+    impl<V> Getter for Wrap<V> {
+        type Out = Field;
+    }
+
+    trait Foo {
+        fn foo(self) -> Field;
+    }
+
+    impl<T, U> Foo for T where T: Conv<U>, T: Getter<Out = U> {
+        fn foo(self) -> Field {
+            let u: U = self.conv();
+            let _ = u;
+            3
+        }
+    }
+
+    fn g<X: Foo>(x: X) -> Field {
+        x.foo()
+    }
+
+    fn main() -> pub Field {
+        g(Wrap::<u8> {})
+    }
+    "#;
+    let program = get_monomorphized(src).unwrap();
+    insta::assert_snapshot!(program, @r"
+    fn main$f0() -> pub Field {
+        g$f1({
+            ()
+        })
+    }
+    fn g$f1(x$l0: ()) -> Field {
+        foo$f2(x$l0)
+    }
+    fn foo$f2(self$l1: ()) -> Field {
+        let u$l2 = conv$f3(self$l1);
+        let _$l3 = u$l2;
+        3
+    }
+    fn conv$f3(self$l4: ()) -> Field {
+        mk$f4()
+    }
+    fn mk$f4() -> Field {
+        7
+    }
+    ");
+}
+
+#[test]
+fn placeholder_impl_associated_constant_type() {
+    let src = r#"
+    trait Tr {
+        let N: u32;
+    }
+
+    pub struct Foo {}
+
+    impl Tr for Foo {
+        let N: _ = 3;
+               ^ The placeholder `_` is not allowed in associated type definitions
+               ^ Associated constants may only be a field or integer type
+               ~ Only numeric constants are allowed
+    }
+
+    fn get<T: Tr>() -> u32 {
+        T::N
+    }
+
+    fn main() {
+        let _ = get::<Foo>();
+    }
+    "#;
+    check_errors(src);
 }

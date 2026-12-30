@@ -19,7 +19,7 @@
 <h1><a href="../../index.html">noir_stdlib</a></h1>
 <div><a href="../../all.html">All items</a></div>
 <h2 id="crate-name"><a href="../index.html">std</a></h2>
-<div id="crate-version">1.0.0-beta.26</div>
+<div id="crate-version">1.1.0</div>
 <h2><a href="#mod">Module embedded_curve_ops</a></h2>
 <h3>Module items</h3>
 <ul class="sidebar-list">
@@ -29,6 +29,7 @@
 <h2>In crate embedded_curve_ops</h2>
 <h3>Modules</h3><ul class="item-list">
 <li><a href="../aes128/index.html">aes128</a></div></li>
+<li><a href="../aes256/index.html">aes256</a></div></li>
 <li><a href="../append/index.html">append</a></div></li>
 <li><a href="../cmp/index.html">cmp</a></div></li>
 <li><a href="../collections/index.html">collections</a></div></li>
@@ -99,12 +100,11 @@
 <div id="search-results" hidden></div>
 <div id="page-content">
 <h2 id="structs">Structs</h2><ul class="item-list">
-<li><div class="item-name"><a href="struct.EmbeddedCurvePoint.html" class="struct">EmbeddedCurvePoint</a></div><div class="item-description">A point on the embedded elliptic curve
-By definition, the base field of the embedded curve is the scalar field of the proof system curve, i.e the Noir Field.
+<li><div class="item-name"><a href="struct.EmbeddedCurvePoint.html" class="struct">EmbeddedCurvePoint</a></div><div class="item-description">A point on the embedded elliptic curve By definition, the base field of the embedded curve is the scalar field of the proof system curve, i.e the Noir <a href="../../std/primitive.Field.html"><code>Field</code></a>.
 x and y denotes the Weierstrass coordinates of the point.</div></li>
-<li><div class="item-name"><a href="struct.EmbeddedCurveScalar.html" class="struct">EmbeddedCurveScalar</a></div><div class="item-description">Scalar for the embedded curve represented as low and high limbs
-By definition, the scalar field of the embedded curve is base field of the proving system curve.
-It may not fit into a Field element, so it is represented with two Field elements; its low and high limbs.</div></li>
+<li><div class="item-name"><a href="struct.EmbeddedCurveScalar.html" class="struct">EmbeddedCurveScalar</a></div><div class="item-description">Scalar for the embedded curve represented as low and high limbs By definition, the scalar field of the embedded curve is base field of the proving system curve.
+It may not fit into a <a href="../../std/primitive.Field.html"><code>Field</code></a> element, so it is represented with two <code>Field</code> elements; its low
+and high limbs.</div></li>
 </ul>
 <h2 id="functions">Functions</h2><ul class="item-list">
 <li><div class="item-name"><a href="fn.embedded_curve_add.html" class="fn">embedded_curve_add</a></div><div class="item-description">Elliptic curve addition
@@ -115,9 +115,8 @@ IMPORTANT: this function is expected to perform a full addition in order to hand
 <li>point at infinity
 As a result, you may not get optimal performance, depending on the assumptions of your inputs.</li>
 </ul></div></li>
-<li><div class="item-name"><a href="fn.fixed_base_scalar_mul.html" class="fn">fixed_base_scalar_mul</a></div><div class="item-description"></div></li>
-<li><div class="item-name"><a href="fn.multi_scalar_mul.html" class="fn">multi_scalar_mul</a></div><div class="item-description">Computes a multi scalar multiplication over the embedded curve.
-For bn254, We have Grumpkin.</div></li>
+<li><div class="item-name"><a href="fn.fixed_base_scalar_mul.html" class="fn">fixed_base_scalar_mul</a></div><div class="item-description">Multiplies the curve's generator by <code>scalar</code>.</div></li>
+<li><div class="item-name"><a href="fn.multi_scalar_mul.html" class="fn">multi_scalar_mul</a></div><div class="item-description">Returns <code>scalars[0] * points[0] + ... + scalars[N - 1] * points[N - 1]</code> on the embedded curve.</div></li>
 </ul>
 </div>
 </main>

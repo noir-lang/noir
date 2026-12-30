@@ -1,0 +1,6 @@
+[package]
+name = "let_bound_numeric_closure_fold"
+type = "bin"
+authors = [""]
+
+[dependencies]

@@ -3,16 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
-const GIT_COMMIT: &&str = &"GIT_COMMIT";
-
 fn main() -> Result<(), String> {
-    // Only use build_data if the environment variable isn't set.
-    if env::var(GIT_COMMIT).is_err() {
-        build_data::set_GIT_COMMIT()?;
-        build_data::set_GIT_DIRTY()?;
-        build_data::no_debug_rebuilds()?;
-    }
-
     let out_dir = env::var("OUT_DIR").unwrap();
     let destination = Path::new(&out_dir).join("execute.rs");
     let mut test_file = File::create(destination).unwrap();
@@ -80,13 +71,10 @@ fn main() -> Result<(), String> {
 /// Tests expected to fail with `--force-brillig --max-stack-frame-size 64`
 /// because they need register spilling (not yet implemented).
 /// Remove tests from this list as spilling is implemented.
-const IGNORED_BRILLIG_SMALL_STACK_TESTS: [&str; 2] = [
+const IGNORED_BRILLIG_SMALL_STACK_TESTS: [&str; 1] = [
     // TODO: Enabling this would require an indirect call convention. We are returning more args than allowed in the stack.
     // To enable this code we would need to pass/return call args through a pointer.
     "brillig_block_parameter_liveness",
-    // This test relies on a specific inliner setting, while we only run
-    // the small stack tests with the default maximally aggressive inliner.
-    "reference_counts_vectors_inliner_0",
 ];
 
 /// Some tests are explicitly ignored in brillig due to them failing.
@@ -184,12 +172,13 @@ const IGNORED_COMPTIME_INTERPRET_NOIR_TESTS: [&str; 1] = [
 ];
 
 /// `nargo execute --minimal-ssa` ignored tests
-const IGNORED_MINIMAL_EXECUTION_TESTS: [&str; 18] = [
+const IGNORED_MINIMAL_EXECUTION_TESTS: [&str; 19] = [
     // internal error: entered unreachable code: unsupported function call type Intrinsic(AssertConstant)
     // These tests contain calls to `assert_constant`, which are evaluated and removed in the full SSA
     // pipeline, but in the minimal they are untouched, and trying to remove them causes a failure because
     // we don't have the other passes that would turn expressions into constants.
     "array_to_vector_constant_length",
+    "black_box_predicate_folded_in_acir_gen",
     "static_assert_empty_loop",
     "brillig_cow_regression",
     "brillig_pedersen",

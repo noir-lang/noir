@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 use std::{borrow::Cow, collections::BTreeMap, fmt::Display};
 
 use acvm::FieldElement;
@@ -60,10 +60,6 @@ pub enum Expression {
 }
 
 impl Expression {
-    pub fn is_array_or_vector_literal(&self) -> bool {
-        matches!(self, Expression::Literal(Literal::Array(_) | Literal::Vector(_)))
-    }
-
     /// The return type of an expression, if it has an obvious one.
     pub fn return_type(&self) -> Option<Cow<Type>> {
         fn borrowed(typ: &Type) -> Option<Cow<Type>> {
@@ -82,7 +78,7 @@ impl Expression {
                 Literal::Str(s) => owned(Type::String(s.len() as u32)),
                 Literal::FmtStr(_, size, expr) => {
                     let typ = expr.return_type()?;
-                    owned(Type::FmtString(*size as u32, Rc::new(typ.into_owned())))
+                    owned(Type::FmtString(*size as u32, Arc::new(typ.into_owned())))
                 }
             },
             Expression::Block(xs) => {
@@ -260,7 +256,7 @@ pub struct Ident {
     pub definition: Definition,
     pub mutable: bool,
     pub name: String,
-    pub typ: Rc<Type>,
+    pub typ: Arc<Type>,
     pub id: IdentId,
 }
 
@@ -444,7 +440,7 @@ pub enum LValue {
 }
 
 pub type Parameters =
-    Vec<(LocalId, /*mutable:*/ bool, /*name:*/ String, Rc<Type>, Visibility)>;
+    Vec<(LocalId, /*mutable:*/ bool, /*name:*/ String, Arc<Type>, Visibility)>;
 
 /// Represents how an Acir function should be inlined.
 /// This type is only relevant for ACIR functions as we do not inline any Brillig functions
@@ -565,20 +561,20 @@ pub struct Function {
 #[derive(Debug, PartialEq, Eq, Clone, Hash, PartialOrd, Ord)]
 pub enum Type {
     Field,
-    Array(/*len:*/ u32, Rc<Type>), // Array(4, Field) = [Field; 4]
+    Array(/*len:*/ u32, Arc<Type>), // Array(4, Field) = [Field; 4]
     Integer(Signedness, /*bits:*/ IntegerBitSize), // u32 = Integer(unsigned, ThirtyTwo)
     Bool,
     String(/*len:*/ u32), // String(4) = str[4]
-    FmtString(/*len:*/ u32, Rc<Type>),
+    FmtString(/*len:*/ u32, Arc<Type>),
     Unit,
     Tuple(Vec<Type>),
-    Vector(Rc<Type>),
-    Reference(Rc<Type>, /*mutable:*/ bool),
+    Vector(Arc<Type>),
+    Reference(Arc<Type>, /*mutable:*/ bool),
     /// `(args, ret, env, unconstrained)`
     Function(
         /*args:*/ Vec<Type>,
-        /*ret:*/ Rc<Type>,
-        /*env:*/ Rc<Type>,
+        /*ret:*/ Arc<Type>,
+        /*env:*/ Arc<Type>,
         /*unconstrained:*/ bool,
     ),
 }
@@ -616,14 +612,6 @@ impl Type {
             | Type::String(_)
             | Type::Unit
             | Type::Function(..) => false,
-        }
-    }
-
-    /// Returns the element type of this array or vector
-    pub fn array_element_type(&self) -> Option<&Type> {
-        match self {
-            Type::Array(_, elem) | Type::Vector(elem) => Some(elem),
-            _ => None,
         }
     }
 
@@ -700,14 +688,6 @@ impl Program {
     /// ID as `main`, although we should never expect a clash in these IDs.
     pub fn global_space_id() -> FuncId {
         FuncId(0)
-    }
-
-    /// Takes a function body by replacing it with `false` and
-    /// returning the previous value
-    pub fn take_function_body(&mut self, function: FuncId) -> Expression {
-        let function_definition = &mut self[function];
-        let replacement = Expression::Block(vec![]);
-        std::mem::replace(&mut function_definition.body, replacement)
     }
 
     pub fn return_visibility(&self) -> Visibility {

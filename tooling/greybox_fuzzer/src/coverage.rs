@@ -467,8 +467,8 @@ impl AccumulatedFuzzerCoverage {
         add_to_leavers(cmp_approach.closest_bits_testcase);
 
         // Remove testcases used in approach
-        for i in 0..32 {
-            add_to_leavers(cmp_approach.testcases_involved[i]);
+        for &testcase in &cmp_approach.testcases_involved {
+            add_to_leavers(testcase);
         }
 
         // Register new metrics that have been reached

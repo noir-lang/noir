@@ -37,12 +37,13 @@ pub(crate) use call::constant_to_radix;
 /// Simplification runs during SSA construction, before the validation pass that would reject such
 /// input, so it cannot rely on validation as a backstop. By default this panics at the call site
 /// (preserving a precise stack trace) since the normal pipeline never produces malformed SSA.
-/// When the owning [`DataFlowGraph`]'s `allow_malformed_simplify` is set — only the `ssa_fuzzer`,
-/// which builds malformed SSA on purpose, does this — it instead emits a trace and returns
+/// When the owning [`DataFlowGraph`]'s `allow_malformed_simplify` is set — only the SSA parser's
+/// `allow_malformed` mode, which builds malformed SSA on purpose, does this — it instead emits a
+/// trace and returns
 /// [`SimplifyResult::None`], leaving the instruction untouched.
 ///
 /// Only for checks on the instruction's *inputs*. Invariants on the simplifier's own logic or
-/// output should remain hard `assert!`s, so genuine compiler bugs still surface even under the fuzzer.
+/// output should remain hard `assert!`s, so genuine compiler bugs still surface even under that mode.
 macro_rules! bail_malformed {
     // Default form, for routines that return `SimplifyResult`: decline by returning `None`.
     ($dfg:expr, $($arg:tt)*) => {
@@ -916,6 +917,46 @@ mod tests {
           b0(v0: [Field; 2]):
             v3 = array_set mut v0, index u32 0, value Field 4
             v5 = array_get v3, index u32 2 -> Field
+            return v5
+        }
+        ";
+        assert_ssa_does_not_change_after_simplifying(src);
+    }
+
+    #[test]
+    fn simplifies_array_get_from_previous_array_set_with_composite_array_param_in_bounds() {
+        // `array_get` indices are semi-flattened: in `[(Field, u32); 2]`, index 3 is the `u32`
+        // of the last element. It is in bounds even though it is not less than the element count.
+        let src = "
+        acir(inline) predicate_pure fn main f0 {
+          b0(v0: [(Field, u32); 2]):
+            v1 = array_set mut v0, index u32 0, value Field 4
+            v2 = array_get v1, index u32 2 -> Field
+            v3 = array_get v1, index u32 3 -> u32
+            return v2, v3
+        }
+        ";
+        let ssa = Ssa::from_str_simplifying(src).unwrap();
+
+        assert_ssa_snapshot!(ssa, @r"
+        acir(inline) predicate_pure fn main f0 {
+          b0(v0: [(Field, u32); 2]):
+            v3 = array_set mut v0, index u32 0, value Field 4
+            v5 = array_get v0, index u32 2 -> Field
+            v7 = array_get v0, index u32 3 -> u32
+            return v5, v7
+        }
+        ");
+    }
+
+    #[test]
+    fn does_not_simplify_array_get_from_previous_array_set_with_composite_array_param_out_of_bounds()
+     {
+        let src = "
+        acir(inline) predicate_pure fn main f0 {
+          b0(v0: [(Field, u32); 2]):
+            v3 = array_set mut v0, index u32 0, value Field 4
+            v5 = array_get v3, index u32 4 -> Field
             return v5
         }
         ";

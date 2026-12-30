@@ -1,0 +1,14 @@
+---
+source: tooling/nargo_cli/tests/execute.rs
+expression: expanded_code
+---
+global KEY: [u8; 32] = [
+    96, 61, 235, 16, 21, 202, 113, 190, 43, 115, 174, 240, 133, 125, 119, 129, 31, 53, 44, 7, 59,
+    97, 8, 215, 45, 152, 16, 163, 9, 20, 223, 244,
+];
+
+global IV: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+fn main(plaintext: [u8; 20], ciphertext: pub [u8; 32]) {
+    assert(std::aes256::aes256_encrypt(plaintext, IV, KEY) == ciphertext);
+}

@@ -111,7 +111,7 @@ pub enum Intrinsic {
     /// result: an array whose elements are the decomposition of the argument into the `radix` base, in the endian order depending on the chosen variant.
     /// The type of the result gives the number of limbs to use for the decomposition.
     ToRadix(Endian),
-    /// BlackBox(BlackBoxFunc) - Calls a blackbox function. More details can be found here: [`acvm-repo::acir::::circuit::opcodes::BlackBoxFuncCall`]
+    /// BlackBox(BlackBoxFunc) - Calls a blackbox function. More details can be found here: [`acvm::acir::circuit::opcodes::BlackBoxFuncCall`]
     BlackBox(BlackBoxFunc),
     /// Hint(Hint) - Avoid its arguments to be removed by DIE.
     /// arguments: ... value id
@@ -242,6 +242,20 @@ impl Intrinsic {
                 | Intrinsic::StrAsBytes
                 | Intrinsic::ArrayAsStrUnchecked
         )
+    }
+
+    /// Returns true if a call to this intrinsic may mutate an array argument in place in Brillig,
+    /// or hand back an alias of one that a later instruction may mutate. Either way the argument's
+    /// storage is not safe to reuse across the call.
+    ///
+    /// Mirrors `is_pure_builtin_func` in `ssa_gen`: a pure intrinsic that is safe for clone elision
+    /// in Brillig can do neither, everything else conservatively can. The purity half is what
+    /// covers the intrinsics that are neither `Pure` nor `PureWithPredicate` — `black_box`, whose
+    /// result is its operand's heap pointer because it lowers to a register move, and the reference
+    /// count reads, which are ordering-dependent on the rc traffic around them.
+    pub(crate) fn may_mutate_or_alias_array_arguments_in_brillig(&self) -> bool {
+        self.unsafe_for_clone_elision_in_brillig()
+            || !matches!(self.purity(), Purity::Pure | Purity::PureWithPredicate)
     }
 
     /// Returns true if this intrinsic may write through its vector operand in place in Brillig,
@@ -668,11 +682,7 @@ impl Instruction {
                     };
 
                     let minus_one = IntegerConstant::Signed { value: -1, bit_size };
-                    if IntegerConstant::from_numeric_constant(rhs, typ) == Some(minus_one) {
-                        return true;
-                    }
-
-                    false
+                    IntegerConstant::from_numeric_constant(rhs, typ) == Some(minus_one)
                 }
                 BinaryOp::Shl | BinaryOp::Shr => {
                     // Bit-shifts which are known to be by a number of bits less than the bit size of the type have no side effects.

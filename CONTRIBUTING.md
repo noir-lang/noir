@@ -108,6 +108,8 @@ For any repository in the noir-lang organization, we require code review & appro
 
 If your Pull Request involves changes in the docs folder, please add the `documentation` flag and request an approval by a DevRel team member[^1]. An approval from DevRel is not necessary to merge your PR.
 
+Please do not force push to your branch once a Noir team member has started reviewing your PR. Doing so means the review has to start again from scratch, which delays merging your PR.
+
 ### With Breaking Changes
 
 Breaking changes need to be documented. Please ask for help from a DevRel[^1] team member if this is a problem for any reason. Breaking changes need a mandatory approval from DevRel.

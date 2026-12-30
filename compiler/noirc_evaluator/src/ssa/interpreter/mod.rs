@@ -3,13 +3,14 @@ use std::{cmp::Ordering, collections::BTreeMap, io::Write};
 use super::{
     Ssa,
     ir::{
-        dfg::DataFlowGraph,
+        dfg::{DataFlowGraph, vector_capacity::vector_capacity_flows},
         function::{Function, FunctionId, RuntimeType},
         instruction::{Binary, BinaryOp, ConstrainError, Instruction, TerminatorInstruction},
         types::Type,
         value::ValueId,
     },
 };
+use crate::brillig::{assert_u32, assert_usize};
 use crate::ssa::ir::{
     instruction::binary::{
         BinaryEvaluationResult, convert_signed_integer_to_field_element, eval_constant_binary_op,
@@ -19,17 +20,18 @@ use crate::ssa::ir::{
     types::NumericType,
 };
 use crate::ssa::opt::pure::Purity;
-use acvm::{AcirField, FieldElement};
+use acvm::{AcirField, FieldElement, acir::brillig::lengths::SemanticLength};
 use errors::{InternalError, InterpreterError, MAX_UNSIGNED_BIT_SIZE};
-use iter_extended::{try_vecmap, vecmap};
+use iter_extended::try_vecmap;
 use itertools::Itertools;
-use noirc_frontend::Shared;
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use shared_cell::SharedCell;
 use value::{ArrayValue, NumericValue, ReferenceValue, StorageIdentity};
 
 pub mod errors;
 mod intrinsics;
+mod shared_cell;
 pub(crate) mod tests;
 pub mod value;
 
@@ -169,7 +171,6 @@ impl CallContext {
 type IResult<T> = Result<T, InterpreterError>;
 pub type IResults = IResult<Vec<Value>>;
 
-#[allow(unused)]
 impl Ssa {
     pub fn interpret(&self, args: Vec<Value>) -> IResults {
         self.interpret_with_options(args, InterpreterOptions::default(), std::io::empty())
@@ -604,7 +605,7 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
     ///
     /// An in-place write into a global is never a write the program itself can make. The
     /// globals are established once, before any evaluation, and every evaluation shares
-    /// them; at run time each Brillig entry point re-initialises the globals region
+    /// them; at run time each Brillig entry point re-initializes the globals region
     /// (`brillig_ir/entry_point.rs`) and ACVM builds a fresh VM per `BrilligCall`, so no
     /// invocation can observe another's write. The interpreter therefore treats global
     /// storage the way it treats storage with a reference count above 1: it copies.
@@ -667,7 +668,7 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
 
         Ok(match &self.dfg()[id] {
             super::ir::value::Value::NumericConstant { constant, typ } => {
-                Value::from_constant(*constant, *typ)?
+                Value::int_from_field(*constant, *typ)?
             }
             super::ir::value::Value::Function(id) => Value::Function(*id),
             super::ir::value::Value::Intrinsic(intrinsic) => Value::Intrinsic(*intrinsic),
@@ -753,58 +754,41 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
         })
     }
 
-    fn lookup_bytes(&self, value_id: ValueId, instruction: &'static str) -> IResult<Vec<u8>> {
+    /// Looks up an array or vector and converts each of its elements with `convert`.
+    fn lookup_vec<T>(
+        &self,
+        value_id: ValueId,
+        instruction: &'static str,
+        expected_type: &'static str,
+        convert: impl Fn(&Value) -> Option<T>,
+    ) -> IResult<Vec<T>> {
         let array = self.lookup_array_or_vector(value_id, instruction)?;
         let array = array.elements.borrow();
         array
             .iter()
             .map(|v| {
-                v.as_u8().ok_or_else(|| {
+                convert(v).ok_or_else(|| {
                     internal(InternalError::TypeError {
                         value_id,
                         value: v.to_string(),
-                        expected_type: "u8",
+                        expected_type,
                         instruction,
                     })
                 })
             })
-            .collect::<Result<Vec<u8>, _>>()
+            .collect()
+    }
+
+    fn lookup_bytes(&self, value_id: ValueId, instruction: &'static str) -> IResult<Vec<u8>> {
+        self.lookup_vec(value_id, instruction, "u8", Value::as_u8)
     }
 
     fn lookup_vec_u32(&self, value_id: ValueId, instruction: &'static str) -> IResult<Vec<u32>> {
-        let array = self.lookup_array_or_vector(value_id, instruction)?;
-        let array = array.elements.borrow();
-        array
-            .iter()
-            .map(|v| {
-                v.as_u32().ok_or_else(|| {
-                    internal(InternalError::TypeError {
-                        value_id,
-                        value: v.to_string(),
-                        expected_type: "u32",
-                        instruction,
-                    })
-                })
-            })
-            .collect::<Result<Vec<u32>, _>>()
+        self.lookup_vec(value_id, instruction, "u32", Value::as_u32)
     }
 
     fn lookup_vec_u64(&self, value_id: ValueId, instruction: &'static str) -> IResult<Vec<u64>> {
-        let array = self.lookup_array_or_vector(value_id, instruction)?;
-        let array = array.elements.borrow();
-        array
-            .iter()
-            .map(|v| {
-                v.as_u64().ok_or_else(|| {
-                    internal(InternalError::TypeError {
-                        value_id,
-                        value: v.to_string(),
-                        expected_type: "u64",
-                        instruction,
-                    })
-                })
-            })
-            .collect::<Result<Vec<u64>, _>>()
+        self.lookup_vec(value_id, instruction, "u64", Value::as_u64)
     }
 
     fn lookup_vec_field(
@@ -812,21 +796,7 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
         value_id: ValueId,
         instruction: &'static str,
     ) -> IResult<Vec<FieldElement>> {
-        let array = self.lookup_array_or_vector(value_id, instruction)?;
-        let array = array.elements.borrow();
-        array
-            .iter()
-            .map(|v| {
-                v.as_field().ok_or_else(|| {
-                    internal(InternalError::TypeError {
-                        value_id,
-                        value: v.to_string(),
-                        expected_type: "Field",
-                        instruction,
-                    })
-                })
-            })
-            .collect::<Result<Vec<FieldElement>, _>>()
+        self.lookup_vec(value_id, instruction, "Field", Value::as_field)
     }
 
     fn lookup_string(&self, value_id: ValueId, instruction: &'static str) -> IResult<String> {
@@ -888,8 +858,8 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
                 Ok(())
             }
             Instruction::Not(id) => self.interpret_not(*id, results[0]),
-            Instruction::Truncate { value, bit_size, max_bit_size } => {
-                self.interpret_truncate(*value, *bit_size, *max_bit_size, results[0])
+            Instruction::Truncate { value, bit_size, max_bit_size: _ } => {
+                self.interpret_truncate(*value, *bit_size, results[0])
             }
             Instruction::Constrain(lhs_id, rhs_id, constrain_error) => {
                 let lhs = self.lookup(*lhs_id)?;
@@ -1014,13 +984,16 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
         &mut self,
         value_id: ValueId,
         bit_size: u32,
-        max_bit_size: u32,
         result: ValueId,
     ) -> IResult<()> {
         let value = self.lookup_numeric(value_id, "truncate")?;
         let typ = value.get_type();
+
+        // Keeping zero bits of a value leaves nothing, so the result is 0. This is what
+        // `truncate_field`, the simplifier, ACIR and Brillig all define it as.
         if bit_size == 0 {
-            return Err(internal(InternalError::TruncateToZeroBits { value_id, max_bit_size }));
+            let zero = NumericValue::int_from_field(FieldElement::zero(), typ)?;
+            return self.define(result, Value::Numeric(zero));
         }
 
         if value.as_bool().is_some() {
@@ -1088,17 +1061,26 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
         let new_results = if side_effects_enabled {
             match function {
                 Value::Function(id) => {
-                    // If we're crossing a constrained -> unconstrained boundary we have to wipe
-                    // any shared mutable fields in our arguments since brillig should conceptually
-                    // receive fresh array on each invocation.
-                    if !self.in_unconstrained_context()
-                        && self.functions[&id].runtime().is_brillig()
-                    {
+                    // A Brillig function called from constrained code, and an ACIR entry point
+                    // (a separate circuit), each receive fresh copies of their array arguments
+                    // and hand back freshly materialized outputs. Neither the callee's in-place
+                    // writes to its parameters nor the caller's in-place writes to one result
+                    // may be visible through another value.
+                    let runtime = self.functions[&id].runtime();
+                    let crosses_entry_point = !self.in_unconstrained_context()
+                        && (runtime.is_brillig() || runtime.is_entry_point());
+                    if crosses_entry_point {
                         for argument in &mut arguments {
                             Self::reset_array_state(argument)?;
                         }
                     }
-                    self.call_function(id, arguments)?
+                    let mut results = self.call_function(id, arguments)?;
+                    if crosses_entry_point {
+                        for result in &mut results {
+                            Self::reset_array_state(result)?;
+                        }
+                    }
+                    results
                 }
                 Value::Intrinsic(intrinsic) => {
                     self.call_intrinsic(intrinsic, argument_ids, results)?
@@ -1151,52 +1133,30 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
         argument_ids: &[ValueId],
         results: &[ValueId],
     ) -> IResult<Vec<Value>> {
-        use crate::ssa::ir::instruction::Intrinsic;
-        // Get the length of the vector
-        if let Value::Intrinsic(intrinsic) = function {
-            let input_vector_info = match intrinsic {
-                Intrinsic::VectorPushBack
-                | Intrinsic::VectorPushFront
-                | Intrinsic::VectorInsert
-                | Intrinsic::VectorPopBack
-                | Intrinsic::VectorPopFront
-                | Intrinsic::VectorRemove => {
-                    let vec = self.lookup_array_or_vector(
-                        argument_ids[1],
-                        "uninitialized vector intrinsic",
-                    )?;
-                    Some((vec.elements.borrow().len(), vec.element_types.clone()))
-                }
-                _ => None,
-            };
-
-            if let Some((input_len, element_types)) = input_vector_info {
-                let element_count = element_types.len();
-                let output_len = match intrinsic {
-                    Intrinsic::VectorPushBack
-                    | Intrinsic::VectorPushFront
-                    | Intrinsic::VectorInsert => input_len + element_count,
-                    Intrinsic::VectorPopBack
-                    | Intrinsic::VectorPopFront
-                    | Intrinsic::VectorRemove => input_len.saturating_sub(element_count),
-                    _ => unreachable!(),
-                };
-
-                return Ok(vecmap(results, |result| {
-                    let typ = self.dfg().type_of_value(*result);
-                    if matches!(*typ, Type::Vector(_)) {
-                        Value::uninitialized_vector(&element_types, output_len, *result)
-                    } else {
-                        Value::uninitialized(&typ, *result)
-                    }
-                }));
+        let flows = match function {
+            Value::Intrinsic(intrinsic) => {
+                vector_capacity_flows(self.dfg(), *intrinsic, argument_ids, results)
             }
-        }
+            _ => Vec::new(),
+        };
 
-        Ok(vecmap(results, |result| {
+        try_vecmap(results, |result| {
             let typ = self.dfg().type_of_value(*result);
-            Value::uninitialized(&typ, *result)
-        }))
+            // A vector intrinsic's result gets the backing capacity the enabled intrinsic would
+            // give it in this interpreter, so that a later merge can read it in full.
+            let Some(flow) = flows.iter().find(|flow| flow.output == *result) else {
+                return Ok(Value::uninitialized(&typ, *result));
+            };
+            let input =
+                self.lookup_array_or_vector(flow.input, "uninitialized vector intrinsic")?;
+            let width = input.element_types.len();
+            let slots = input.elements.borrow().len();
+            let capacity = slots.checked_div(width).unwrap_or(0);
+            let capacity = SemanticLength(assert_u32(capacity));
+            let capacity = flow.change.apply(capacity).expect("Vector capacity overflow");
+            let output_len = assert_usize(capacity.0) * width;
+            Ok(Value::uninitialized_vector(&input.element_types, output_len, *result))
+        })
     }
 
     /// Try to get a function's name or approximate it if it is not known
@@ -1212,8 +1172,9 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
         }
     }
 
-    /// Reset the value's `Shared` states in each array within. This is used to mimic each
-    /// invocation of the brillig vm receiving fresh values. No matter the history of this value
+    /// Reset the value's `SharedCell` states in each array within. This is used to mimic each
+    /// invocation of the brillig vm, or of a separate ACIR circuit, receiving and returning
+    /// fresh values. No matter the history of this value
     /// (e.g. even if they were previously returned from another brillig function) the reference
     /// count should always be 1 and it shouldn't alias any other arrays.
     fn reset_array_state(value: &mut Value) -> IResult<()> {
@@ -1232,8 +1193,8 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
                 for element in &mut elements {
                     Self::reset_array_state(element)?;
                 }
-                array_value.elements = Shared::new(elements);
-                array_value.rc = Shared::new(1);
+                array_value.elements = SharedCell::new(elements);
+                array_value.rc = SharedCell::new(1);
                 Ok(())
             }
         }
@@ -1288,14 +1249,14 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
     /// In the ACIR runtime a nested array must be a fresh copy rather than a shared handle:
     /// `array_get` returns a fresh nested array and `array_set` stores a fresh copy of an
     /// array-valued element. Otherwise a later mutable array set on the source array would
-    /// also mutate the value produced here, since both would share the same `Shared` handle.
+    /// also mutate the value produced here, since both would share the same `SharedCell` handle.
     /// In the Brillig runtime this aliasing is expected, so the value is cloned as-is.
     fn copy_nested_array_in_acir(&self, value: &Value) -> Value {
         if !self.in_unconstrained_context()
             && let Some(array) = value.as_array_or_vector()
         {
             return Value::ArrayOrVector(ArrayValue {
-                elements: Shared::new(array.elements.borrow().to_vec()),
+                elements: SharedCell::new(array.elements.borrow().to_vec()),
                 rc: array.rc,
                 element_types: array.element_types,
                 length: array.length,
@@ -1401,12 +1362,14 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
             let storage = array.elements.as_ptr() as StorageIdentity;
             let is_rc_one = *array.rc.borrow() == 1;
             // A global is not the sole live reference to its storage even when its reference
-            // count says so, so `is_rc_one` alone is not licence to write through it — see
-            // [`Self::is_global_storage`].
+            // count says so, so `is_rc_one` alone is not license to write through it — see
+            // [`Self::is_global_storage`]. Nor is the `mutable` flag: each ACIR circuit
+            // materializes its own copy of the globals, so a write the pass allows in one
+            // circuit must not be visible to an entry point it calls.
             let should_mutate = if self.in_unconstrained_context() {
                 is_rc_one && !self.is_global_storage(storage)
             } else {
-                mutable
+                mutable && !self.is_global_storage(storage)
             };
 
             if index >= length {
@@ -1416,8 +1379,11 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
             if should_mutate {
                 // In a constrained context arrays have value semantics: an in-place write
                 // here only reuses the backing store of an array value that the Mutable
-                // Array Set Optimizations pass proved dead, so it is not a caller-visible
-                // mutation and purity analysis rightly ignores it. Only in Brillig, where
+                // Array Set Optimizations pass proved dead within the current function, so
+                // it is not a caller-visible mutation and purity analysis rightly ignores it.
+                // That per-function proof covers parameters only because every ACIR function
+                // reaching that pass is an entry point that owns its inputs, which
+                // `interpret_call` models by copying arrays across the call boundary. Only in Brillig, where
                 // the reference count governs genuine sharing, is writing through
                 // argument-reachable storage observable by the caller.
                 if self.in_unconstrained_context() {
@@ -1431,8 +1397,8 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
                 }
                 let mut elements = array.elements.borrow().to_vec();
                 elements[index as usize] = value;
-                let elements = Shared::new(elements);
-                let rc = Shared::new(1);
+                let elements = SharedCell::new(elements);
+                let rc = SharedCell::new(1);
                 let element_types = array.element_types.clone();
                 let length = array.length;
                 Value::ArrayOrVector(ArrayValue { elements, rc, element_types, length })
@@ -1560,8 +1526,8 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
         }
 
         let array = Value::ArrayOrVector(ArrayValue {
-            elements: Shared::new(elements),
-            rc: Shared::new(1),
+            elements: SharedCell::new(elements),
+            rc: SharedCell::new(1),
             element_types,
             length,
         });
@@ -1584,7 +1550,7 @@ impl<'ssa, W: Write> Interpreter<'ssa, W> {
 /// Evaluate an integer (non-`Field`, non-`u1`) binary operation in the field+type model.
 ///
 /// `lhs`/`rhs` are integer values of the same type whose stored field is the two's-complement bit
-/// pattern (which may be out of range in ACIR mode). The runtime selects overflow behaviour:
+/// pattern (which may be out of range in ACIR mode). The runtime selects overflow behavior:
 /// Brillig wraps in fixed-width registers, while ACIR carries the extended field and range-checks at
 /// checked operations. Comparisons, bitwise ops, shifts, div/mod and *signed* checked arithmetic
 /// reduce their operands and reuse [`eval_constant_binary_op`]; only unchecked arithmetic and
@@ -1643,7 +1609,9 @@ fn evaluate_integer_binary(
             if !lhs.is_signed() =>
         {
             if is_brillig {
-                eval_via_constant_binary_op(lhs_field, rhs_field, operator, typ, binary, &overflow)
+                eval_via_constant_binary_op(
+                    lhs_field, rhs_field, operator, typ, is_brillig, binary, &overflow,
+                )
             } else {
                 if matches!(operator, Mul { .. }) && bit_size == 128 {
                     let product = BigUint::from_bytes_be(&lhs_field.to_be_bytes())
@@ -1687,7 +1655,9 @@ fn evaluate_integer_binary(
 
         // Signed checked arithmetic, div/mod, comparisons and bitwise ops all reduce their
         // operands; reuse the constant-folder's semantics.
-        _ => eval_via_constant_binary_op(lhs_field, rhs_field, operator, typ, binary, &overflow),
+        _ => eval_via_constant_binary_op(
+            lhs_field, rhs_field, operator, typ, is_brillig, binary, &overflow,
+        ),
     }
 }
 
@@ -1699,6 +1669,7 @@ fn eval_via_constant_binary_op(
     rhs_field: FieldElement,
     operator: BinaryOp,
     typ: NumericType,
+    is_brillig: bool,
     binary: &Binary,
     overflow: &impl Fn() -> InterpreterError,
 ) -> IResult<NumericValue> {
@@ -1709,7 +1680,7 @@ fn eval_via_constant_binary_op(
     let lhs_field = truncate_field(lhs_field, bit_size);
     let rhs_field = truncate_field(rhs_field, bit_size);
 
-    match eval_constant_binary_op(lhs_field, rhs_field, operator, typ) {
+    match eval_constant_binary_op(lhs_field, rhs_field, operator, typ, is_brillig) {
         BinaryEvaluationResult::Success(field, result_type) => {
             NumericValue::int_from_field(field, result_type)
         }

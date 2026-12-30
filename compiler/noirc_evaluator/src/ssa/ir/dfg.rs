@@ -19,7 +19,7 @@ use super::{
         TerminatorInstruction,
     },
     integer::IntegerConstant,
-    map::DenseMap,
+    map::{DenseMap, DenseSideTable},
     types::{NumericType, Type},
     value::{Value, ValueId, ValueMapping},
 };
@@ -28,24 +28,22 @@ use acvm::{
     FieldElement,
     acir::{
         AcirField,
-        brillig::lengths::{ElementTypesLength, SemanticLength, SemiFlattenedLength},
+        brillig::lengths::{ElementTypesLength, SemanticLength},
     },
 };
 use iter_extended::vecmap;
 use noirc_errors::call_stack::{CallStack, CallStackHelper, CallStackId};
 use rustc_hash::FxHashMap as HashMap;
 use serde::{Deserialize, Serialize};
-use serde_with::DisplayFromStr;
-use serde_with::serde_as;
 use simplify::{SimplifyResult, simplify};
 
 pub(crate) mod simplify;
+pub(crate) mod vector_capacity;
 
 /// The `DataFlowGraph` contains most of the actual data in a function including
 /// its blocks, instructions, and values. This struct is largely responsible for
 /// owning most data in a function and handing out Ids to this data that can be
 /// shared without worrying about ownership.
-#[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct DataFlowGraph {
     /// Runtime of the [function][super::function::Function] that owns this [`DataFlowGraph`].
@@ -65,8 +63,12 @@ pub(crate) struct DataFlowGraph {
     /// Currently, we need to define them in a better way
     /// Call instructions require the func signature, but
     /// other instructions may need some more reading on my part
-    #[serde_as(as = "HashMap<DisplayFromStr, _>")]
-    results: HashMap<InstructionId, smallvec::SmallVec<[ValueId; 1]>>,
+    ///
+    /// Instruction ids are dense indices into `instructions`, so a [`DenseSideTable`] gives the
+    /// same lookups as a map without hashing, and keeps the near-sequential access pattern of
+    /// passes walking a block's instructions cache-friendly. It has exactly one entry per
+    /// instruction: `make_instruction` appends it.
+    results: DenseSideTable<Instruction, smallvec::SmallVec<[ValueId; 1]>>,
 
     /// Storage for all of the values defined in this
     /// function.
@@ -108,8 +110,11 @@ pub(crate) struct DataFlowGraph {
     ///
     /// Instructions inserted by internal SSA passes that don't correspond to user code
     /// may not have a corresponding location.
+    ///
+    /// Instructions without a location, including ids past the end of the table, have the
+    /// default `CallStackId`.
     #[serde(skip)]
-    locations: HashMap<InstructionId, CallStackId>,
+    locations: DenseSideTable<Instruction, CallStackId>,
 
     pub(crate) call_stack_data: CallStackHelper,
 
@@ -132,8 +137,9 @@ pub(crate) struct DataFlowGraph {
     /// When `false` (the default), a `simplify_*` routine that detects malformed input — SSA that
     /// could not arise from well-formed compilation — panics via [`bail_malformed!`][crate::ssa::ir::dfg::simplify::bail_malformed].
     /// When `true`, those routines instead emit a trace and decline to simplify, leaving the
-    /// instruction untouched. Only producers of deliberately malformed SSA (the `ssa_fuzzer`) set
-    /// this; the normal pipeline keeps it `false` so malformed SSA surfaces loudly.
+    /// instruction untouched. Only producers of deliberately malformed SSA set this (the SSA
+    /// parser's `allow_malformed` mode); the normal pipeline keeps it `false` so malformed SSA
+    /// surfaces loudly.
     #[serde(skip)]
     pub(crate) allow_malformed_simplify: bool,
 }
@@ -141,7 +147,6 @@ pub(crate) struct DataFlowGraph {
 /// The `GlobalsGraph` contains the actual global data.
 /// Global data is expected to only be numeric constants or array constants (which are represented by `Instruction::MakeArray`).
 /// The global's data will shared across functions and should be accessible inside of a function's `DataFlowGraph`.
-#[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GlobalsGraph {
     /// Storage for all of the global values
@@ -149,8 +154,7 @@ pub struct GlobalsGraph {
     /// All of the instructions in the global value space.
     /// These are expected to all be `Instruction::MakeArray`
     instructions: DenseMap<Instruction>,
-    #[serde_as(as = "HashMap<DisplayFromStr, _>")]
-    results: HashMap<InstructionId, smallvec::SmallVec<[ValueId; 1]>>,
+    results: DenseSideTable<Instruction, smallvec::SmallVec<[ValueId; 1]>>,
     #[serde(skip)]
     constants: HashMap<(FieldElement, NumericType), ValueId>,
 }
@@ -231,6 +235,11 @@ impl DataFlowGraph {
         self.values.iter()
     }
 
+    /// Number of Values in this DFG, including unused Values
+    pub(crate) fn num_values(&self) -> usize {
+        self.values.len()
+    }
+
     /// Returns the parameters of the given block
     pub(crate) fn block_parameters(&self, block: BasicBlockId) -> &[ValueId] {
         self.blocks[block].parameters()
@@ -249,7 +258,8 @@ impl DataFlowGraph {
         ctrl_typevars: Option<Vec<Type>>,
     ) -> InstructionId {
         let id = self.instructions.insert(instruction_data);
-        self.make_instruction_results(id, ctrl_typevars);
+        let results = self.make_instruction_results(id, ctrl_typevars);
+        self.results.push(id, results);
         id
     }
 
@@ -275,7 +285,7 @@ impl DataFlowGraph {
     ) -> InstructionId {
         let id = self.make_instruction(instruction_data, ctrl_typevars);
         self.blocks[block].insert_instruction(id);
-        self.locations.insert(id, call_stack);
+        self.locations.set(id, call_stack);
         id
     }
 
@@ -509,17 +519,12 @@ impl DataFlowGraph {
         self.intrinsics.get(&intrinsic)
     }
 
-    /// Attaches results to the instruction, clearing any previous results.
-    ///
-    /// This does not normally need to be called manually as it is called within
-    /// `make_instruction` automatically.
-    ///
-    /// Returns the results of the instruction
-    pub(crate) fn make_instruction_results(
+    /// Creates the result values of a newly inserted instruction and returns them.
+    fn make_instruction_results(
         &mut self,
         instruction: InstructionId,
         ctrl_typevars: Option<Vec<Type>>,
-    ) {
+    ) -> smallvec::SmallVec<[ValueId; 1]> {
         let mut results = smallvec::SmallVec::new();
         let mut position = 0;
         self.for_each_instruction_result_type(instruction, ctrl_typevars, |this, typ| {
@@ -527,8 +532,7 @@ impl DataFlowGraph {
             position += 1;
             results.push(result);
         });
-
-        self.results.insert(instruction, results);
+        results
     }
 
     /// Return the result types of this instruction.
@@ -692,7 +696,7 @@ impl DataFlowGraph {
 
     /// Returns all of result values which are attached to this instruction.
     pub(crate) fn instruction_results(&self, instruction_id: InstructionId) -> &[ValueId] {
-        self.results.get(&instruction_id).expect("expected a list of Values").as_slice()
+        self.results.get(instruction_id).expect("expected a list of Values").as_slice()
     }
 
     /// Returns N results, asserting that there are exactly N items.
@@ -712,7 +716,7 @@ impl DataFlowGraph {
     /// Doing this avoids shifting over each instruction after this one in its block's instructions vector.
     pub(crate) fn remove_instruction(&mut self, instruction: InstructionId) {
         self.instructions[instruction] = Instruction::Noop;
-        self.results.insert(instruction, smallvec::SmallVec::new());
+        self.results[instruction] = smallvec::SmallVec::new();
     }
 
     /// Remove instructions for which the `keep` functions returns `false`.
@@ -809,77 +813,6 @@ impl DataFlowGraph {
         }
     }
 
-    /// Try to find out the capacity of a vector by tracing it back to a `MakeArray`.
-    pub(crate) fn try_get_vector_capacity(&self, value: ValueId) -> Option<SemanticLength> {
-        // For arrays we know the size statically
-        if let Some(length) = self.try_get_array_length(value) {
-            return Some(length);
-        }
-
-        match self.get_local_or_global_instruction(value)? {
-            Instruction::MakeArray { .. } => {
-                let (array, typ) = self.get_array_constant(value)?;
-                let elements_size = typ.element_size();
-
-                let length = if elements_size.0 == 0 {
-                    SemanticLength(assert_u32(array.len()))
-                } else {
-                    SemiFlattenedLength(assert_u32(array.len())) / elements_size
-                };
-                Some(length)
-            }
-            Instruction::ArraySet { array, .. } | Instruction::ArrayGet { array, .. } => {
-                self.try_get_vector_capacity(*array)
-            }
-            Instruction::Call { func, arguments } => {
-                // Handle vector intrinsics that return vectors with known capacities
-                if !matches!(*self.type_of_value(value), Type::Vector(_)) {
-                    return None;
-                }
-
-                if let Value::Intrinsic(intrinsic) = &self[*func] {
-                    use crate::ssa::ir::instruction::Intrinsic;
-                    // Try to get the semantic length, if it's a known constant.
-                    // It should be okay to use the semantic length; for example the ValueMerger would get fewer items.
-                    let length = self
-                        .get_numeric_constant(arguments[0])
-                        .map(|length| length.to_u128() as u32)
-                        .map(SemanticLength);
-                    // Otherwise fall back to the physical capacity.
-                    let length = length.or_else(|| self.try_get_vector_capacity(arguments[1]));
-                    // Then adjust it. Note that this handling of PushBack assumes that even if
-                    // the dynamic semantic length was less than the capacity, we will grow the vector.
-                    if let Some(base) = length {
-                        match intrinsic {
-                            Intrinsic::VectorPopFront
-                            | Intrinsic::VectorPopBack
-                            | Intrinsic::VectorRemove => {
-                                Some(SemanticLength(base.0.saturating_sub(1)))
-                            }
-                            Intrinsic::VectorPushBack
-                            | Intrinsic::VectorPushFront
-                            | Intrinsic::VectorInsert => {
-                                Some(SemanticLength(base.0.saturating_add(1)))
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            Instruction::IfElse { then_value, else_value, .. } => {
-                // The capacity is the longer of the two after merging.
-                let then_capacity = self.try_get_vector_capacity(*then_value)?;
-                let else_capacity = self.try_get_vector_capacity(*else_value)?;
-                Some(SemanticLength(std::cmp::max(then_capacity.0, else_capacity.0)))
-            }
-            _ => None,
-        }
-    }
-
     /// If this value points to an array of constant bytes, returns a string
     /// consisting of those bytes if they form a valid UTF-8 string.
     pub(crate) fn get_string(&self, value: ValueId) -> Option<String> {
@@ -898,7 +831,8 @@ impl DataFlowGraph {
         String::from_utf8(bytes).ok()
     }
 
-    /// A constant index less than the array length is safe
+    /// A constant index is safe when it is below the array's semi-flattened length
+    /// (element count × element size). Dynamic indices and vectors are never safe.
     pub(crate) fn is_safe_index(&self, index: ValueId, array: ValueId) -> bool {
         #[allow(clippy::match_like_matches_macro)]
         match (&*self.type_of_value(array), self.get_numeric_constant(index)) {
@@ -924,7 +858,12 @@ impl DataFlowGraph {
     /// The source block afterward will be left in a valid but emptied state. The
     /// destination block will also have its terminator overwritten with that of the
     /// source block.
+    ///
+    /// The two blocks must be distinct: moving a block into itself empties and refills it, which
+    /// leaves it unchanged rather than merging anything.
     pub(crate) fn inline_block(&mut self, source: BasicBlockId, destination: BasicBlockId) {
+        debug_assert_ne!(source, destination, "cannot inline a block into itself");
+
         let source = &mut self.blocks[source];
         let mut instructions = source.take_instructions();
         let terminator = source.take_terminator();
@@ -940,7 +879,7 @@ impl DataFlowGraph {
     }
 
     pub(crate) fn get_instruction_call_stack_id(&self, instruction: InstructionId) -> CallStackId {
-        self.locations.get(&instruction).copied().unwrap_or_default()
+        self.locations.get(instruction).copied().unwrap_or_default()
     }
 
     pub(crate) fn get_call_stack(&self, call_stack: CallStackId) -> CallStack {
@@ -1290,5 +1229,136 @@ mod tests {
         // call terminates.
         let bits = main.dfg.get_value_max_num_bits(returned);
         assert!(bits <= FieldElement::max_num_bits());
+    }
+
+    /// The vector capacity of the value `main` returns.
+    fn capacity_of_returned_vector(src: &str) -> (Option<u32>, Option<u32>) {
+        let ssa = Ssa::from_str(src).unwrap();
+        let main = ssa.main();
+        let returned = main.returns().expect("expected a Return terminator")[0];
+        (
+            main.dfg.try_get_vector_capacity(returned).map(|c| c.0),
+            main.dfg.try_get_vector_backing_capacity(returned).map(|c| c.0),
+        )
+    }
+
+    #[test]
+    fn vector_capacity_of_as_vector_is_the_array_length() {
+        let src = "
+        acir(inline) fn main f0 {
+          b0(v0: [Field; 3]):
+            v1, v2 = call as_vector(v0) -> (u32, [Field])
+            v4, v5 = call vector_push_back(v1, v2, Field 1) -> (u32, [Field])
+            return v5
+        }
+        ";
+        assert_eq!(capacity_of_returned_vector(src), (Some(4), Some(4)));
+    }
+
+    #[test]
+    fn vector_capacity_flows_through_black_box_hint() {
+        let src = "
+        acir(inline) fn main f0 {
+          b0(v0: u32):
+            v1 = make_array [Field 1, Field 2] : [Field]
+            v2, v3 = call black_box(v0, v1) -> (u32, [Field])
+            return v3
+        }
+        ";
+        assert_eq!(capacity_of_returned_vector(src), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn vector_capacity_uses_constant_length_only_when_asked() {
+        // The backing array of `v1` holds 3 elements, but the semantic length passed to the
+        // `push_back` is 1.
+        let src = "
+        acir(inline) fn main f0 {
+          b0():
+            v1 = make_array [Field 1, Field 2, Field 3] : [Field]
+            v2, v3 = call vector_push_back(u32 1, v1, Field 4) -> (u32, [Field])
+            return v3
+        }
+        ";
+        assert_eq!(capacity_of_returned_vector(src), (Some(2), Some(4)));
+    }
+
+    // Each `if` merges the two previous vectors (a Fibonacci-shaped dependency), so the number of
+    // distinct paths from the last vector back to the leaves is exponential in `depth`. This
+    // guards that the capacity of a merge is computed without walking those paths.
+    #[test]
+    fn vector_capacity_terminates_on_deep_if_else_chain() {
+        let depth = 64;
+
+        let mut src = String::from(
+            "acir(inline) fn main f0 {\n  b0(v0: u1, v1: u1):\n    \
+             v2 = make_array [Field 1] : [Field]\n    \
+             v3 = make_array [Field 1, Field 2] : [Field]\n",
+        );
+        for i in 4..=depth {
+            src.push_str(&format!("    v{i} = if v0 then v{} else (if v1) v{}\n", i - 1, i - 2));
+        }
+        src.push_str(&format!("    return v{depth}\n}}\n"));
+
+        assert_eq!(capacity_of_returned_vector(&src), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn vector_capacity_traces_through_array_set_chain() {
+        let src = "
+        acir(inline) fn main f0 {
+          b0(v0: Field):
+            v1 = make_array [Field 1, Field 2, Field 3] : [Field]
+            v2 = array_set v1, index u32 0, value v0
+            v3 = array_set v2, index u32 2, value v0
+            return v3
+        }
+        ";
+        assert_eq!(capacity_of_returned_vector(src), (Some(3), Some(3)));
+    }
+
+    #[test]
+    fn vector_capacity_of_zero_sized_elements_follows_the_length() {
+        // A `make_array` of zero-sized elements holds no values, so its capacity is the number
+        // of values (zero) and growing it is only visible through the constant length.
+        let src = "
+        acir(inline) fn main f0 {
+          b0():
+            v0 = make_array [] : [()]
+            v3, v4 = call vector_push_back(u32 2, v0) -> (u32, [()])
+            return v4
+        }
+        ";
+        assert_eq!(capacity_of_returned_vector(src), (Some(3), Some(1)));
+    }
+
+    #[test]
+    fn vector_capacity_of_loaded_vector_is_unknown() {
+        let src = "
+        acir(inline) fn main f0 {
+          b0():
+            v0 = make_array [Field 1] : [Field]
+            v1 = allocate -> &mut [Field]
+            store v0 at v1
+            v2 = load v1 -> [Field]
+            v5, v6 = call vector_push_back(u32 1, v2, Field 2) -> (u32, [Field])
+            return v6
+        }
+        ";
+        // The constant length still sizes the result when it is used.
+        assert_eq!(capacity_of_returned_vector(src), (Some(2), None));
+    }
+
+    #[test]
+    fn vector_capacity_that_would_overflow_is_unknown() {
+        let src = "
+        acir(inline) fn main f0 {
+          b0(v0: [Field; 4294967295]):
+            v1, v2 = call as_vector(v0) -> (u32, [Field])
+            v4, v5 = call vector_push_back(v1, v2, Field 1) -> (u32, [Field])
+            return v5
+        }
+        ";
+        assert_eq!(capacity_of_returned_vector(src), (None, None));
     }
 }

@@ -56,6 +56,14 @@ pub(super) fn assert_cfg_is_flattened(function: &Function) {
     assert_eq!(blocks.len(), 1, "CFG contains more than 1 block");
 }
 
+/// Asserts that constant array indices have not been shifted past the in-memory array header yet.
+///
+/// `brillig_array_get_and_set` applies that shift once, at the end of the pipeline. Before it runs
+/// a constant index names the slot it reads or writes directly; afterwards it does not.
+pub(super) fn assert_no_brillig_array_offsets(function: &Function) {
+    assert!(!function.dfg.brillig_arrays_offset, "Brillig array indices have already been offset");
+}
+
 /// Asserts that no reachable block has a `JmpIf` with a constant condition.
 ///
 /// A constant-condition `JmpIf` should have been folded into an unconditional
@@ -121,7 +129,7 @@ pub(super) fn assert_not_if_else(instruction: &Instruction) {
 /// ACIR has no memory operations, so by this point `mem2reg` must have promoted every allocation.
 /// One surviving here means it could not: something kept the address first-class past the last
 /// `mem2reg` run, which is usually an aggregate that still holds the reference — an array of
-/// references which is live, or one which is dead but was not recognised as such, leaving the
+/// references which is live, or one which is dead but was not recognized as such, leaving the
 /// address ineligible for promotion.
 ///
 /// Dynamically selecting a reference out of an array is the known way to keep an address

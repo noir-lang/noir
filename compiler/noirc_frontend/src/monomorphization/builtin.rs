@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
 use acvm::{AcirField, FieldElement};
 use iter_extended::vecmap;
@@ -8,11 +8,11 @@ use crate::{
     Type,
     ast::IntegerBitSize,
     monomorphization::{
-        CanonicalBindings, Monomorphizer,
+        FunctionKey, Monomorphizer,
         ast::{self, Definition, FuncId, Function, InlineType},
         errors::MonomorphizationError,
     },
-    node_interner::{self, ExprId},
+    node_interner::ExprId,
     shared::{Builtin, Signedness, Visibility},
     token::FmtStrFragment,
 };
@@ -48,27 +48,17 @@ impl Monomorphizer<'_> {
     /// Try to evaluate certain builtin functions (just the function itself) given their type.
     /// All builtins are function types, so the evaluated result will always be a new function or None.
     ///
-    /// Prerequisite: `typ = typ.follow_bindings()`,
-    ///          and: `turbofish_generics = vecmap(turbofish_generics, Type::follow_bindings)`,
-    ///          and: `bindings_key` was produced by `Monomorphizer::canonicalize_bindings`.
-    #[expect(clippy::too_many_arguments)]
+    /// `key` is the function instance being evaluated; the new function is recorded under it.
     pub(super) fn try_evaluate_builtin(
         &mut self,
         builtin: Builtin,
-        typ: Type,
-        turbofish_generics: Vec<Type>,
-        bindings_key: CanonicalBindings,
-        is_unconstrained: bool,
-        id: node_interner::FuncId,
+        key: FunctionKey,
         location: Location,
     ) -> Result<Option<FuncId>, MonomorphizationError> {
         let Some(opcode) = HandledOpcode::from_builtin(builtin) else { return Ok(None) };
 
-        let (parameter_types, return_type, env, unconstrained) = match typ {
-            Type::Function(parameters, ret, env, unconstrained) => {
-                (parameters, ret, env, unconstrained)
-            }
-            other => unreachable!("Expected built-in to be a function, found {other:?}"),
+        let Type::Function(parameter_types, return_type, _env, _unconstrained) = &key.typ else {
+            unreachable!("Expected built-in to be a function, found {:?}", key.typ);
         };
 
         let converted_return_type = Self::convert_type(return_type.as_ref(), location)?;
@@ -78,7 +68,7 @@ impl Monomorphizer<'_> {
             HandledOpcode::CheckedTransmute => {
                 assert_eq!(parameter_types.len(), 1);
                 let parameter_id = self.next_local_id();
-                let parameter_type = Rc::new(Self::convert_type(&parameter_types[0], location)?);
+                let parameter_type = Arc::new(Self::convert_type(&parameter_types[0], location)?);
                 parameters = vec![(
                     parameter_id,
                     false,
@@ -117,21 +107,13 @@ impl Monomorphizer<'_> {
                 body,
                 return_type: converted_return_type,
                 return_visibility: Visibility::Private,
-                unconstrained: is_unconstrained,
+                unconstrained: key.is_unconstrained,
                 inline_type: InlineType::InlineAlways,
                 is_entry_point: false,
                 allow_constant_return: false,
             },
         );
-        let typ = Type::Function(parameter_types, return_type, env, unconstrained);
-        self.define_function(
-            id,
-            typ,
-            turbofish_generics,
-            bindings_key,
-            is_unconstrained,
-            new_function_id,
-        );
+        self.define_function(key, new_function_id);
         Ok(Some(new_function_id))
     }
 
@@ -156,7 +138,7 @@ impl Monomorphizer<'_> {
 
         let bits_as_expr = vecmap(bits, |bit| Expression::Literal(Literal::Bool(bit != 0)));
 
-        let typ = Type::Vector(Rc::new(Type::Bool));
+        let typ = Type::Vector(Arc::new(Type::Bool));
         let arr_literal = ArrayLiteral { typ, contents: bits_as_expr };
         Expression::Literal(Literal::Vector(arr_literal))
     }
@@ -180,7 +162,7 @@ impl Monomorphizer<'_> {
             Expression::Literal(Literal::Integer(byte.into(), int_type.clone(), location))
         });
 
-        let typ = Type::Vector(Rc::new(int_type));
+        let typ = Type::Vector(Arc::new(int_type));
         let arr_literal = ArrayLiteral { typ, contents: bytes_as_expr };
         Expression::Literal(Literal::Vector(arr_literal))
     }
@@ -280,8 +262,8 @@ impl Monomorphizer<'_> {
     fn create_zeroed_function(
         &mut self,
         parameter_types: &[ast::Type],
-        ret_type: Rc<ast::Type>,
-        env_type: Rc<ast::Type>,
+        ret_type: Arc<ast::Type>,
+        env_type: Arc<ast::Type>,
         unconstrained: bool,
         location: Location,
     ) -> ast::Expression {
@@ -302,7 +284,7 @@ impl Monomorphizer<'_> {
                 self.next_local_id(),
                 false,
                 "_".into(),
-                Rc::new(parameter_type.clone()),
+                Arc::new(parameter_type.clone()),
                 Visibility::Private,
             )
         }));
@@ -332,7 +314,7 @@ impl Monomorphizer<'_> {
             mutable: false,
             location: None,
             name: lambda_name.to_owned(),
-            typ: Rc::new(ast::Type::Function(
+            typ: Arc::new(ast::Type::Function(
                 parameter_types.to_owned(),
                 ret_type,
                 env_type,
@@ -360,8 +342,8 @@ impl Monomorphizer<'_> {
             return Ok(Some(match HandledOpcode::from_builtin(*opcode) {
                 Some(HandledOpcode::CheckedTransmute) => {
                     assert_eq!(arguments.len(), 1);
-                    let parameter_type = self.interner.id_type(arguments[0]).follow_bindings();
-                    let result_type = self.interner.id_type(expr_id).follow_bindings();
+                    let parameter_type = self.expr_type(arguments[0]).follow_bindings();
+                    let result_type = self.expr_type(*expr_id).follow_bindings();
                     self.check_transmute(&parameter_type, &result_type, location)?;
                     argument_values[0].clone()
                 }

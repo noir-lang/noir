@@ -126,7 +126,10 @@
 use acvm::acir::brillig::lengths::{
     ElementTypesLength, ElementsFlattenedLength, FlattenedLength, SemanticLength,
 };
-use acvm::acir::{circuit::opcodes::BlockType, native_types::Witness};
+use acvm::acir::{
+    circuit::{AssertionPayload, opcodes::BlockType},
+    native_types::{Expression, Witness},
+};
 use acvm::{FieldElement, acir::AcirField, acir::circuit::opcodes::BlockId};
 use iter_extended::vecmap;
 use itertools::Itertools;
@@ -253,24 +256,84 @@ impl Context<'_> {
         }
 
         let array_typ = dfg.type_of_value(array);
-        // A disabled `array_set` writes the read-back dummy value to the very slots it was read
-        // from, leaving memory unchanged whatever those slots' types are — there is nothing for
-        // a fallback offset to protect, so only reads need one.
-        let offset = if store_value.is_none() {
-            self.compute_offset(instruction, dfg, &array_typ)
-        } else {
-            0
+
+        // The memory ops this access lowers to carry its only bounds check, so the message that
+        // translates a failure back into the array's logical coordinates travels with the access
+        // until it reaches the first of them.
+        let payload = self.logical_index_out_of_bounds_payload(&array_typ, index, dfg)?;
+
+        let gating = match (dfg.is_safe_index(index, array), store_value) {
+            // The access stays on the slots the program asked for, so there is no fallback slot
+            // to compute: an offset would be discarded, and computing one for a read whose
+            // result type does not describe any element field would fail for nothing.
+            (true, _) => IndexGating::Safe,
+            // A disabled `array_set` writes the read-back dummy value to the very slots it was
+            // read from, leaving memory unchanged whatever those slots' types are — there is
+            // nothing for a fallback offset to protect, so only reads need one.
+            (false, Some(_)) => IndexGating::Gated { fallback_offset: 0 },
+            (false, None) => IndexGating::Gated {
+                fallback_offset: self.compute_offset(instruction, dfg, &array_typ)?,
+            },
         };
+        let inputs_start = self.acir_context.next_opcode_index();
         let (new_index, new_value) =
-            self.convert_array_operation_inputs(array, dfg, index, store_value, offset)?;
+            self.convert_array_operation_inputs(array, dfg, index, store_value, gating)?;
+        // Converting the inputs can emit memory ops of its own — the element-type-sizes lookup a
+        // non-homogeneous layout needs, and the dummy read of a predicated write — and both are
+        // indexed by the access's index, so they fail before the access itself does.
+        let payload = self.acir_context.attach_payload_to_first_memory_op(inputs_start, payload);
 
         if let Some(new_value) = new_value {
-            self.array_set(instruction, new_index, new_value, dfg, mutable)?;
+            self.array_set(instruction, new_index, new_value, dfg, mutable, payload)?;
         } else {
-            self.array_get(instruction, array, new_index, dfg)?;
+            self.array_get(instruction, array, new_index, dfg, payload)?;
         }
 
         Ok(())
+    }
+
+    /// Builds the payload that makes an out-of-bounds access report the logical index and length
+    /// the program was written in, rather than the flattened coordinates ACIR memory works in.
+    ///
+    /// An array whose elements span several ACIR cells is read and written through a flattened
+    /// index, so the bounds check its memory op carries fails with `index * element_size` against
+    /// the flattened block length — numbers that appear nowhere in the program. The two checks are
+    /// otherwise the same, since the flattened index passes the flattened length exactly when the
+    /// logical index passes the logical length, so the message is all that needs fixing. Attaching
+    /// it as a payload keeps it free: a payload is data the solver evaluates over the witness map
+    /// once the op has already failed, so it lays down no opcode and no constraint of its own.
+    ///
+    /// The logical index is recovered rather than computed. SSA generation reaches the `field`th
+    /// field of element `logical` of an array with `element_size` fields per element at index
+    /// `element_size * logical + field`, so dividing that expression through by `element_size`
+    /// yields an expression for `logical` over witnesses the access has already computed —
+    /// `field` is below `element_size` and so falls out as the remainder. Dividing every
+    /// coefficient exactly is what makes the payload trustworthy: an index that is not laid out
+    /// this way does not divide, and reports the flattened coordinates as before.
+    ///
+    /// Returns `None` for an access whose implicit check already reports logical coordinates
+    /// (see [`index_needs_logical_payload`]), and for a vector, whose length is not known here.
+    fn logical_index_out_of_bounds_payload(
+        &mut self,
+        array_typ: &Type,
+        index: ValueId,
+        dfg: &DataFlowGraph,
+    ) -> Result<Option<AssertionPayload<FieldElement>>, RuntimeError> {
+        let Type::Array(element_types, len) = array_typ else {
+            return Ok(None);
+        };
+        if !index_needs_logical_payload(element_types) {
+            return Ok(None);
+        }
+
+        let element_size = array_typ.element_size().0;
+        let index_var = self.convert_numeric_value(index, dfg)?;
+        let index_expr = self.acir_context.var_to_expression(index_var)?;
+        let Some(logical_index) = divide_expression(&index_expr, element_size) else {
+            return Ok(None);
+        };
+
+        Ok(Some(self.acir_context.generate_index_out_of_bounds_payload(logical_index, len.0)))
     }
 
     /// Resolves an array operation whose side-effects predicate is statically false.
@@ -524,9 +587,17 @@ impl Context<'_> {
     /// units of the index it biases: an item ordinal diverges from it as soon as a multi-slot
     /// field precedes the matched one, sending the fallback read to slots of unrelated types.
     ///
-    /// A match always exists for SSA generated from Noir source: an `array_get`'s result is
-    /// one of the element's fields. No match is an ICE (reachable only through hand-written
-    /// SSA, which the SSA validator currently accepts).
+    /// A match always exists for a read that SSA generation produced: an `array_get`'s result is
+    /// one of the element's fields. It is not an invariant the SSA type system enforces, though —
+    /// [`crate::ssa::validation`] only checks an `array_get`'s result type against the element
+    /// types when a reference is involved, and deliberately tolerates a numeric mismatch left
+    /// behind by a pass in code it has already proven unreachable. Such a read has no slot whose
+    /// type this can vouch for, so it is reported as an ICE rather than lowered onto a fallback
+    /// slot that could hold a wider value than the result's leaves declare.
+    ///
+    /// Only a read whose index is gated needs an offset, so the error is out of reach for the
+    /// safe-index reads that a defaulted (constant) index produces; see
+    /// [`Context::handle_array_operation`].
     ///
     /// cf. <https://github.com/noir-lang/noir/pull/4971>
     fn compute_offset(
@@ -534,9 +605,14 @@ impl Context<'_> {
         instruction: InstructionId,
         dfg: &DataFlowGraph,
         array_typ: &Type,
-    ) -> usize {
+    ) -> Result<usize, RuntimeError> {
         let (Type::Array(element_types, _) | Type::Vector(element_types)) = array_typ else {
-            unreachable!("ICE: array_get must operate on an array or vector, got {array_typ}")
+            return Err(InternalError::Unexpected {
+                expected: "an array or vector to read from".to_owned(),
+                found: array_typ.to_string(),
+                call_stack: self.acir_context.get_call_stack(),
+            }
+            .into());
         };
 
         let [result] = dfg.instruction_result(instruction);
@@ -545,13 +621,17 @@ impl Context<'_> {
         let mut offset = 0;
         for typ in element_types.iter() {
             if *typ == *result_type {
-                return offset;
+                return Ok(offset);
             }
             offset += typ.flattened_size().0 as usize;
         }
-        unreachable!(
-            "ICE: array_get result type {result_type} is not a field of the array element type ({array_typ})"
-        )
+        Err(InternalError::General {
+            message: format!(
+                "array_get result type {result_type} is not a field of the array element type ({array_typ})"
+            ),
+            call_stack: self.acir_context.get_call_stack(),
+        }
+        .into())
     }
 
     /// Sets up the inputs for an `ArrayGet` / `ArraySet` instruction.
@@ -560,8 +640,8 @@ impl Context<'_> {
     /// (predicated) value to store.
     ///
     /// [`Self::get_flattened_index`] gates the returned index by the side-effects predicate
-    /// where necessary and biases the disabled-branch fallback to `offset`, so the dummy value
-    /// a disabled read returns is type-compatible with the read's result type
+    /// where necessary and biases the disabled-branch fallback to `gating`'s offset, so the
+    /// dummy value a disabled read returns is type-compatible with the read's result type
     /// (see [`Self::compute_offset`]).
     fn convert_array_operation_inputs(
         &mut self,
@@ -569,17 +649,12 @@ impl Context<'_> {
         dfg: &DataFlowGraph,
         index: ValueId,
         store_value: Option<ValueId>,
-        offset: usize,
+        gating: IndexGating,
     ) -> Result<(AcirVar, Option<AcirValue>), RuntimeError> {
         let array_typ = dfg.type_of_value(array_id);
 
         let shift = ElementTypeSizesArrayShift::None;
         let index_var = self.convert_numeric_value(index, dfg)?;
-        let gating = if dfg.is_safe_index(index, array_id) {
-            IndexGating::Safe
-        } else {
-            IndexGating::Gated { fallback_offset: offset }
-        };
         let index_var =
             self.get_flattened_index(&array_typ, array_id, index_var, dfg, gating, shift)?;
 
@@ -723,10 +798,11 @@ impl Context<'_> {
         array: ValueId,
         var_index: AcirVar,
         dfg: &DataFlowGraph,
+        payload: Option<AssertionPayload<FieldElement>>,
     ) -> Result<(), RuntimeError> {
         let [result] = dfg.instruction_result(instruction);
         let res_typ = dfg.type_of_value(result);
-        let value = self.load_array_value(array, var_index, &res_typ, dfg)?;
+        let value = self.load_array_value(array, var_index, &res_typ, dfg, payload)?;
         self.define_result(dfg, instruction, value);
         Ok(())
     }
@@ -738,6 +814,7 @@ impl Context<'_> {
         mut var_index: AcirVar,
         res_typ: &Type,
         dfg: &DataFlowGraph,
+        payload: Option<AssertionPayload<FieldElement>>,
     ) -> Result<AcirValue, RuntimeError> {
         // Get operations to call-data parameters are replaced by a get to the call-data-bus array
         let call_data_info = self
@@ -774,7 +851,12 @@ impl Context<'_> {
             let call_data_block = self.ensure_array_is_initialized(array_id, dfg)?;
             let bus_index = self.acir_context.add_constant(FieldElement::from(bus_index as i128));
             let mut current_index = self.acir_context.add_var(bus_index, var_index)?;
-            self.get_from_call_data(&mut current_index, call_data_block, res_typ)
+            // Initializing the block above reads its source at fixed slots, which no index can
+            // push out of bounds, so the message is only offered to the reads of the access.
+            let read_start = self.acir_context.next_opcode_index();
+            let value = self.get_from_call_data(&mut current_index, call_data_block, res_typ);
+            self.acir_context.attach_payload_to_first_memory_op(read_start, payload);
+            value
         } else if res_typ.flattened_size().0 == 0 {
             // Reading a zero-slot value (e.g. an empty nested array like `[u8; 0]`) emits no
             // `MemoryOp` reads, so initializing the source array's block here would leave an
@@ -786,7 +868,10 @@ impl Context<'_> {
             // initialized lazily here rather than for every `ArrayGet` (call-data reads are served
             // from the databus block and never touch this one).
             let block_id = self.ensure_array_is_initialized(array, dfg)?;
-            self.array_get_value(res_typ, block_id, &mut var_index)
+            let read_start = self.acir_context.next_opcode_index();
+            let value = self.array_get_value(res_typ, block_id, &mut var_index);
+            self.acir_context.attach_payload_to_first_memory_op(read_start, payload);
+            value
         }
     }
 
@@ -864,6 +949,7 @@ impl Context<'_> {
         store_value: AcirValue,
         dfg: &DataFlowGraph,
         mutate_array: bool,
+        payload: Option<AssertionPayload<FieldElement>>,
     ) -> Result<(), RuntimeError> {
         // Pass the instruction between array methods rather than the internal fields themselves
         let Instruction::ArraySet { array, value: store_value_id, .. } = dfg[instruction] else {
@@ -897,7 +983,11 @@ impl Context<'_> {
         let [result_id] = dfg.instruction_result(instruction);
         let block_id = self.resolve_array_set_block(array, result_id, dfg, mutate_array)?;
 
+        // Copying the source array into a new block reads it at fixed slots, which no index can
+        // push out of bounds, so the message is only offered to the writes of the access.
+        let write_start = self.acir_context.next_opcode_index();
         self.array_set_value(&store_value, block_id, &mut var_index)?;
+        self.acir_context.attach_payload_to_first_memory_op(write_start, payload);
 
         let result_value = self.make_array_set_result_value(array, block_id, dfg)?;
 
@@ -1317,11 +1407,15 @@ impl Context<'_> {
         // (memory reads/writes, comparisons, etc.) would fail the ACVM bounds check on
         // a disabled branch with an OOB user-supplied index. `mul_var` constant-folds
         // when the predicate is `0` or `1`, so this is free in those cases.
-        let var_index = match gating {
-            IndexGating::Safe => var_index,
-            IndexGating::Gated { .. } => {
+        //
+        // Gating is what makes a fallback slot reachable at all, so the offset to bias by is
+        // carried out of this match: an index that took the ungated arm has no `fallback_offset`
+        // in scope below, and so cannot be biased.
+        let (var_index, fallback_offset) = match gating {
+            IndexGating::Safe => (var_index, None),
+            IndexGating::Gated { fallback_offset } => {
                 let predicate = self.predicate();
-                self.acir_context.mul_var(var_index, predicate)?
+                (self.acir_context.mul_var(var_index, predicate)?, Some(fallback_offset))
             }
         };
 
@@ -1337,18 +1431,19 @@ impl Context<'_> {
 
         // The gated flat index is `0` on a disabled branch; bias it to the fallback slot.
         // `raw_index * predicate + fallback_offset * (1 - predicate)` yields the raw index when
-        // the predicate is `1` and `fallback_offset` when it is `0`.
-        match gating {
-            IndexGating::Gated { fallback_offset } if fallback_offset != 0 => {
-                let one = self.acir_context.add_constant(FieldElement::one());
-                let predicate = self.predicate();
-                let not_pred = self.acir_context.sub_var(one, predicate)?;
-                let offset_var = self.acir_context.add_constant(fallback_offset);
-                let offset_term = self.acir_context.mul_var(offset_var, not_pred)?;
-                Ok(self.acir_context.add_var(flat_index, offset_term)?)
-            }
-            IndexGating::Safe | IndexGating::Gated { .. } => Ok(flat_index),
-        }
+        // the predicate is `1` and `fallback_offset` when it is `0`. Both branches above start
+        // element 0 at flat slot `0` — a constant element size scales `0` to `0`, and the
+        // element-type-sizes table's first entry is the start of element 0's first field — so
+        // the bias is measured from the start of the block either way.
+        let Some(fallback_offset) = fallback_offset.filter(|offset| *offset != 0) else {
+            return Ok(flat_index);
+        };
+        let one = self.acir_context.add_constant(FieldElement::one());
+        let predicate = self.predicate();
+        let not_pred = self.acir_context.sub_var(one, predicate)?;
+        let offset_var = self.acir_context.add_constant(fallback_offset);
+        let offset_term = self.acir_context.mul_var(offset_var, not_pred)?;
+        self.acir_context.add_var(flat_index, offset_term)
     }
 
     /// Calculate the flattened size of a value.
@@ -1582,6 +1677,60 @@ pub(super) fn flattened_value_size(value: &AcirValue) -> FlattenedLength {
     }
 }
 
+/// Returns whether an out-of-bounds access to an array of these element types needs a payload
+/// to report the logical index and length, because the memory op's own check reports coordinates
+/// scaled away from them.
+///
+/// The index SSA generation hands the memory op is `element_size * logical + field`, and the op
+/// scales that again by the cells each field occupies, so the op's check reports the program's
+/// own coordinates only when neither factor changes anything: one field per element, and one
+/// cell for that field. Either factor alone is not enough. An element whose fields flatten to a
+/// single cell still has its index scaled by `element_size` when it has more than one field —
+/// the others are zero-sized — and an element of a single field still has its index scaled by
+/// that field's width when the field spans several cells.
+///
+/// An element with no fields at all has no index to scale, and no `element_size` to divide by.
+fn index_needs_logical_payload(element_types: &[Type]) -> bool {
+    let element_size = element_types.len();
+    let element_flattened_size: FlattenedLength =
+        element_types.iter().map(|typ| typ.flattened_size()).sum();
+    element_size > 1 || (element_size == 1 && element_flattened_size.0 != 1)
+}
+
+/// Divides every coefficient of `expr` by `divisor`, yielding an expression whose value is
+/// `expr / divisor` rounded down, or `None` unless the division is exact.
+///
+/// Only the constant term is allowed a remainder: an index into an array of `divisor` fields per
+/// element carries the field being accessed there, and that field is what rounding down drops. A
+/// coefficient that does not divide exactly means the expression is not laid out as a multiple of
+/// `divisor` plus such a field, so there is nothing to recover and the caller must not pretend
+/// otherwise. Coefficients too large to read as integers (a subtraction leaves one just below the
+/// field modulus) are rejected for the same reason.
+fn divide_expression(
+    expr: &Expression<FieldElement>,
+    divisor: u32,
+) -> Option<Expression<FieldElement>> {
+    let divisor = u128::from(divisor);
+    let divide_exactly = |coefficient: &FieldElement| -> Option<FieldElement> {
+        let coefficient = coefficient.try_into_u128()?;
+        (coefficient % divisor == 0).then(|| FieldElement::from(coefficient / divisor))
+    };
+
+    Some(Expression {
+        mul_terms: expr
+            .mul_terms
+            .iter()
+            .map(|(coefficient, lhs, rhs)| Some((divide_exactly(coefficient)?, *lhs, *rhs)))
+            .collect::<Option<Vec<_>>>()?,
+        linear_combinations: expr
+            .linear_combinations
+            .iter()
+            .map(|(coefficient, witness)| Some((divide_exactly(coefficient)?, *witness)))
+            .collect::<Option<Vec<_>>>()?,
+        q_c: FieldElement::from(expr.q_c.try_into_u128()? / divisor),
+    })
+}
+
 /// Returns whether the array's elements have a constant size.
 ///
 /// This is useful as it then allows us to calculate the flattened index by multiplying by this constant
@@ -1603,5 +1752,88 @@ pub(super) fn array_has_constant_element_size(array_typ: &Type) -> Option<u32> {
         // If the array has no types in it it can be because it's something like `[(); 3]` where `()` is represented
         // as "no types". And in this case the array has constant element size because it's zero.
         Some(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use acvm::{FieldElement, acir::AcirField, acir::native_types::Witness};
+
+    use super::{Expression, SemanticLength, Type, divide_expression, index_needs_logical_payload};
+
+    /// `[Field; len]`
+    fn field_array(len: u32) -> Type {
+        Type::Array(Arc::new(vec![Type::field()]), SemanticLength(len))
+    }
+
+    #[test]
+    fn single_field_of_a_single_cell_needs_no_payload() {
+        // The index is neither multiplied by a field count nor by a cell width, so the memory
+        // op's check already reports the program's index and length.
+        assert!(!index_needs_logical_payload(&[Type::field()]));
+    }
+
+    #[test]
+    fn no_fields_needs_no_payload() {
+        assert!(!index_needs_logical_payload(&[]));
+    }
+
+    #[test]
+    fn several_fields_need_a_payload() {
+        assert!(index_needs_logical_payload(&[Type::field(), Type::field()]));
+    }
+
+    #[test]
+    fn single_field_of_several_cells_needs_a_payload() {
+        // `[[Field; 2]; N]`: one field per element, but the memory op scales the index by its
+        // width of two cells.
+        assert!(index_needs_logical_payload(&[field_array(2)]));
+    }
+
+    #[test]
+    fn several_fields_that_flatten_to_one_cell_need_a_payload() {
+        // `struct S { a: [Field; 0], b: Field }` occupies a single cell, but SSA generation still
+        // reaches `b` at `2 * logical + 1`, so the memory op reports twice the index it was given.
+        assert!(index_needs_logical_payload(&[field_array(0), Type::field()]));
+    }
+
+    /// `2 * w1 + 4 * w2 * w3 + 7`, the shape of an index into an array of two fields per element.
+    fn index_expression() -> Expression<FieldElement> {
+        Expression {
+            mul_terms: vec![(FieldElement::from(4u128), Witness(2), Witness(3))],
+            linear_combinations: vec![(FieldElement::from(2u128), Witness(1))],
+            q_c: FieldElement::from(7u128),
+        }
+    }
+
+    #[test]
+    fn divides_every_coefficient_and_drops_the_field_offset() {
+        let divided = divide_expression(&index_expression(), 2).expect("divides by two");
+
+        assert_eq!(divided.mul_terms, vec![(FieldElement::from(2u128), Witness(2), Witness(3))]);
+        assert_eq!(divided.linear_combinations, vec![(FieldElement::one(), Witness(1))]);
+        // The offset of the field being accessed within the element is below the element size,
+        // so it falls out as the remainder of the constant term.
+        assert_eq!(divided.q_c, FieldElement::from(3u128));
+    }
+
+    #[test]
+    fn rejects_an_expression_that_is_not_a_multiple() {
+        // 2 * w1 does not divide by 4, so the expression describes no index into an array of
+        // four fields per element and nothing can be recovered from it.
+        assert!(divide_expression(&index_expression(), 4).is_none());
+    }
+
+    #[test]
+    fn rejects_a_coefficient_too_large_to_read_as_an_integer() {
+        let expr = Expression {
+            mul_terms: Vec::new(),
+            linear_combinations: vec![(-FieldElement::from(2u128), Witness(1))],
+            q_c: FieldElement::zero(),
+        };
+
+        assert!(divide_expression(&expr, 2).is_none());
     }
 }

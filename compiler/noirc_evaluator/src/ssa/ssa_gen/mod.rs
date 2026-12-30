@@ -3,13 +3,16 @@ mod program;
 mod tests;
 mod value;
 
+use std::cell::Cell;
+use std::sync::Once;
+
 use acvm::AcirField;
 use noirc_errors::call_stack::CallStack;
 use noirc_frontend::hir_def::expr::Constructor;
 use noirc_frontend::token::FmtStrFragment;
 pub use program::Ssa;
 
-use context::{Loop, SharedContext};
+use context::{FunctionQueueState, Loop, SharedContext};
 use iter_extended::{try_vecmap, vecmap};
 use itertools::Itertools;
 use noirc_errors::Location;
@@ -66,14 +69,21 @@ pub fn generate_ssa(program: Program) -> Result<Ssa, RuntimeError> {
 
     // Queue the main function for compilation; the `FunctionContext` constructor below pops
     // it back off the queue.
-    context.get_or_queue_function(main_id);
+    let mut function_queue = FunctionQueueState::default();
+    function_queue.get_or_queue_function(main_id);
     let main_runtime = if main.unconstrained {
         RuntimeType::Brillig(main.inline_type)
     } else {
         RuntimeType::Acir(main.inline_type)
     };
-    let mut function_context =
-        FunctionContext::new(main.name.clone(), &main.parameters, main_runtime, &context, globals);
+    let mut function_context = FunctionContext::new(
+        main.name.clone(),
+        &main.parameters,
+        main_runtime,
+        &context,
+        function_queue,
+        globals,
+    );
     function_context.builder.current_function.dfg.allow_constant_return =
         main.allow_constant_return;
 
@@ -87,7 +97,7 @@ pub fn generate_ssa(program: Program) -> Result<Ssa, RuntimeError> {
     //   of the order in which calls to them are first encountered.
     for function in &context.program.functions {
         if function.is_entry_point && function.id != main_id {
-            context.get_or_queue_function(function.id);
+            function_context.function_queue.get_or_queue_function(function.id);
         }
     }
 
@@ -144,7 +154,9 @@ pub fn generate_ssa(program: Program) -> Result<Ssa, RuntimeError> {
     // function queue as they were found in codegen_ident. This queueing will happen each time a
     // previously-unseen function is found so we need now only continue popping from this queue
     // to generate SSA for each function used within the program.
-    while let Some((src_function_id, dest_id)) = context.pop_next_function_in_queue() {
+    while let Some((src_function_id, dest_id)) =
+        function_context.function_queue.pop_next_function_in_queue()
+    {
         let function = &context.program[src_function_id];
         function_context.new_function(dest_id, function);
         function_context.codegen_function_body(&function.body)?;
@@ -155,16 +167,40 @@ pub fn generate_ssa(program: Program) -> Result<Ssa, RuntimeError> {
     validate_ssa_or_err(ssa, true)
 }
 
+thread_local! {
+    /// Whether this thread is inside [`catch_unwind_silently`].
+    static SILENCING_PANICS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f`, catching a panic without printing it.
+///
+/// The panic hook is shared by every thread, so it must not be swapped per call while other
+/// threads may panic. One wrapper hook is installed, once, around whichever hook was set before
+/// it. The wrapper stays quiet on a thread that is inside this function and passes every other
+/// panic on. A hook set after the first call replaces the wrapper; panics inside this function
+/// are then printed.
+fn catch_unwind_silently<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
+    static INSTALL_HOOK: Once = Once::new();
+    INSTALL_HOOK.call_once(|| {
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !SILENCING_PANICS.with(Cell::get) {
+                previous_hook(info);
+            }
+        }));
+    });
+
+    let was_silencing = SILENCING_PANICS.with(|silencing| silencing.replace(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    SILENCING_PANICS.with(|silencing| silencing.set(was_silencing));
+    result
+}
+
 /// Run the panicky validation, and try to turn it into a [`RuntimeError`] if it fails.
 ///
 /// On failure the SSA is printed when the `NOIR_SHOW_INVALID_SSA` env var is set.
 pub fn validate_ssa_or_err(ssa: Ssa, full: bool) -> Result<Ssa, RuntimeError> {
-    // Temporarily take the hook, so we don't get the panic printout.
-    let old_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_info| {}));
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| validate_ssa(&ssa, full)));
-    std::panic::set_hook(old_hook);
+    let result = catch_unwind_silently(|| validate_ssa(&ssa, full));
 
     if let Err(payload) = result {
         // Print the SSA, but it's potentially massive, and if we resume the unwind it might be displayed
@@ -582,9 +618,9 @@ impl FunctionContext<'_> {
             Type::Array(_, len) => {
                 if context::array_index_needs_explicit_oob_check(runtime, array_type) {
                     let logical_len = len.0;
-                    // For a composite element type, ACIR's implicit memory op check reports the
-                    // flattened index and size. Attach a dynamic error carrying the logical index
-                    // and length so the reported message matches what the user wrote.
+                    // An array that needs an explicit check has no memory op to carry a payload
+                    // reporting the logical index and length, so a composite element's flattened
+                    // coordinates have to be replaced by a dynamic error on the check itself.
                     let dynamic_error = if runtime.is_acir() && array_type.element_size().0 > 1 {
                         Some(self.out_of_bounds_error(index, logical_len))
                     } else {
@@ -693,6 +729,10 @@ impl FunctionContext<'_> {
     ///
     /// This matches the message ACVM produces for simple (non-composite) arrays, but reports the
     /// logical index and length rather than the flattened memory coordinates.
+    ///
+    /// Only an explicit check needs this. An array with a memory op has the same message attached
+    /// to that op as a payload instead, which costs no opcodes (see
+    /// `logical_index_out_of_bounds_payload` in `crate::acir::arrays`).
     fn out_of_bounds_error(&mut self, index: ValueId, array_len: u32) -> ConstrainError {
         // The template holds a single `{}` interpolation for the runtime index; the logical length
         // is a compile-time constant so it is baked directly into the static text.
@@ -832,35 +872,28 @@ impl FunctionContext<'_> {
         //
         // ```noir
         // let index = start;
-        // // did_not_hit_break is set to false if a break is hit in the for body
-        // let did_not_hit_break = true;
         // for index in start..end {
-        //   body;
+        //   body; // a `break` here jumps to `final_iteration_end`
         // }
-        // if start <= end && did_not_hit_break {
+        // if start <= end {
         //   index = end;
         //   body;
         // }
+        // final_iteration_end:
         // ```
         //
         // That is, we generate an exclusive for loop and include an extra final iteration that
-        // is only executed if the start is less than the end, and if no break was hit in the loop body.
-        let did_not_hit_break_var = if inclusive {
-            let did_not_hit_break_var = self.builder.insert_allocate(Type::bool());
-            let zero = self.builder.numeric_constant(true, NumericType::bool());
-            self.builder.insert_store(did_not_hit_break_var, zero);
-            Some(did_not_hit_break_var)
-        } else {
-            None
-        };
+        // is only executed if the start is less than or equal to the end. A `break` in the
+        // exclusive iterations jumps past the final iteration, so the two copies of the body are
+        // never both reachable after a `break`.
+        let final_iteration_end = inclusive.then(|| self.builder.insert_block());
 
-        // Remember the blocks and variable used in case there are break/continue instructions
-        // within the loop which need to jump to them.
+        // Remember the blocks used in case there are break/continue instructions within the loop
+        // which need to jump to them.
         self.enter_loop(Loop {
             loop_entry,
             loop_index: Some(loop_index),
-            loop_end,
-            did_not_hit_break_var,
+            loop_end: final_iteration_end.unwrap_or(loop_end),
         });
 
         // Set the location of the initial jmp instruction to the start range. This is the location
@@ -884,7 +917,7 @@ impl FunctionContext<'_> {
 
         let result = self.codegen_expression(&for_expr.block);
         self.codegen_unless_break_or_continue(result, |this, _| {
-            let new_loop_index = this.make_offset(loop_index, 1, true);
+            let new_loop_index = this.increment_loop_index(loop_index);
             this.builder.terminate_with_jmp(loop_entry, vec![new_loop_index]);
         })?;
 
@@ -893,28 +926,38 @@ impl FunctionContext<'_> {
         self.exit_loop();
 
         // Generate the final iteration for inclusive ranges
-        if let Some(did_not_hit_break_var) = did_not_hit_break_var {
-            let final_iteration = self.builder.insert_block();
-            let final_iteration_end = self.builder.insert_block();
-
-            let did_not_hit_break = self.builder.insert_load(did_not_hit_break_var, Type::bool());
+        if let Some(final_iteration_end) = final_iteration_end {
             // `start <= end` is equivalent to `!(start > end)`
             let end_is_less_than_start =
                 self.builder.insert_binary(end_index, BinaryOp::Lt, start_index);
             let start_is_less_than_or_equal_to_end =
                 self.builder.insert_not(end_is_less_than_start);
-            let should_execute_loop_body = self.builder.insert_binary(
-                did_not_hit_break,
-                BinaryOp::And,
-                start_is_less_than_or_equal_to_end,
-            );
-            self.builder.terminate_with_jmpif_no_args(
-                should_execute_loop_body,
-                final_iteration,
-                final_iteration_end,
-            );
 
-            self.builder.switch_to_block(final_iteration);
+            // The guard often simplifies to a constant (e.g. `0..=n` over an unsigned type), and a
+            // block must not be terminated by a `jmpif` on a constant: a known-true guard runs the
+            // final iteration in the current block, and a known-false one skips it.
+            match self
+                .builder
+                .current_function
+                .dfg
+                .get_numeric_constant(start_is_less_than_or_equal_to_end)
+            {
+                Some(constant) if constant.is_zero() => {
+                    self.builder.terminate_with_jmp(final_iteration_end, vec![]);
+                    self.builder.switch_to_block(final_iteration_end);
+                    return Ok(Self::unit_value());
+                }
+                Some(_) => (),
+                None => {
+                    let final_iteration = self.builder.insert_block();
+                    self.builder.terminate_with_jmpif_no_args(
+                        start_is_less_than_or_equal_to_end,
+                        final_iteration,
+                        final_iteration_end,
+                    );
+                    self.builder.switch_to_block(final_iteration);
+                }
+            }
 
             // We need to be in the context of a loop because a `break` in the loop, in the final
             // iteration, has to jump somewhere.
@@ -925,7 +968,6 @@ impl FunctionContext<'_> {
                 loop_entry: final_iteration_end,
                 loop_index: None,
                 loop_end: final_iteration_end,
-                did_not_hit_break_var: None,
             });
 
             // Temporarily allow redefinitions because:
@@ -968,12 +1010,7 @@ impl FunctionContext<'_> {
         let loop_body = self.builder.insert_block();
         let loop_end = self.builder.insert_block();
 
-        self.enter_loop(Loop {
-            loop_entry: loop_body,
-            loop_index: None,
-            loop_end,
-            did_not_hit_break_var: None,
-        });
+        self.enter_loop(Loop { loop_entry: loop_body, loop_index: None, loop_end });
 
         self.builder.terminate_with_jmp(loop_body, vec![]);
 
@@ -1018,12 +1055,7 @@ impl FunctionContext<'_> {
         let condition = self.codegen_non_tuple_expression(&while_.condition)?;
         self.builder.terminate_with_jmpif_no_args(condition, while_body, while_end);
 
-        self.enter_loop(Loop {
-            loop_entry: while_entry,
-            loop_index: None,
-            loop_end: while_end,
-            did_not_hit_break_var: None,
-        });
+        self.enter_loop(Loop { loop_entry: while_entry, loop_index: None, loop_end: while_end });
 
         // Codegen the body
         self.builder.switch_to_block(while_body);
@@ -1169,8 +1201,7 @@ impl FunctionContext<'_> {
 
         let mut blocks_to_merge = Vec::with_capacity(last_case);
 
-        for i in 0..last_case {
-            let case = &match_expr.cases[i];
+        for case in &match_expr.cases[..last_case] {
             let variant_tag = self.variant_index_value(&case.constructor, tag_type)?;
             let eq = self.builder.insert_binary(tag, BinaryOp::Eq, variant_tag);
 
@@ -1581,12 +1612,6 @@ impl FunctionContext<'_> {
     fn codegen_break(&mut self) -> Result<Values, RuntimeError> {
         let current_loop = self.current_loop();
 
-        if let Some(did_not_hit_break_var) = current_loop.did_not_hit_break_var {
-            // `did_not_hit_break_var = false` means we hit a break
-            let zero = self.builder.numeric_constant(false, NumericType::bool());
-            self.builder.insert_store(did_not_hit_break_var, zero);
-        }
-
         let loop_end = current_loop.loop_end;
         self.builder.terminate_with_jmp(loop_end, Vec::new());
 
@@ -1598,7 +1623,7 @@ impl FunctionContext<'_> {
 
         // Must remember to increment i before jumping
         if let Some(loop_index) = loop_.loop_index {
-            let new_loop_index = self.make_offset(loop_index, 1, true);
+            let new_loop_index = self.increment_loop_index(loop_index);
             self.builder.terminate_with_jmp(loop_.loop_entry, vec![new_loop_index]);
         } else {
             self.builder.terminate_with_jmp(loop_.loop_entry, vec![]);

@@ -412,7 +412,7 @@ fn display_instruction_inner(
         }
         Instruction::RangeCheck { value, max_bit_size, assert_message } => {
             let message =
-                assert_message.as_ref().map(|message| format!(", {message:?}")).unwrap_or_default();
+                assert_message.as_ref().map_or_default(|message| format!(", {message:?}"));
             write!(f, "range_check {} to {} bits{}", show(*value), *max_bit_size, message)
         }
         Instruction::IfElse { then_condition, then_value, else_condition, else_value } => {

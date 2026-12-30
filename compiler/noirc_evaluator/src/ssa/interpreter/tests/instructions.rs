@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use crate::ssa::interpreter::shared_cell::SharedCell;
 use acvm::FieldElement;
 use iter_extended::vecmap;
-use noirc_frontend::Shared;
 
 use crate::ssa::{
     interpreter::{
@@ -801,6 +801,24 @@ fn truncate() {
     assert_eq!(value, from_constant(constant.into(), NumericType::unsigned(32)));
 }
 
+/// Keeping zero bits of a value leaves nothing, so the result is 0. `truncate_field`, the
+/// simplifier, ACIR and Brillig all agree on that, so the interpreter has to as well: Constant
+/// Folding rewrites `truncate u32 5 to 0 bits` to `u32 0`, and an interpreter that rejects the
+/// instruction disagrees with the SSA the compiler itself produces.
+#[test]
+fn truncate_to_zero_bits() {
+    let value = expect_value(
+        "
+        acir(inline) fn main f0 {
+          b0():
+            v0 = truncate u32 5 to 0 bits, max_bit_size: 32
+            return v0
+        }
+    ",
+    );
+    assert_eq!(value, from_constant(0_u128.into(), NumericType::unsigned(32)));
+}
+
 /// Truncating a *negative* signed value performs no sign-specific logic: it reduces the
 /// value's two's-complement field representation modulo `2^bit_size`, i.e. it keeps the
 /// low `bit_size` bits. The result keeps the original signed type, so it is the masked
@@ -875,7 +893,7 @@ fn truncate_then_cast_preserves_in_range_negative() {
     assert_eq!(value, from_constant(65436_u32.into(), NumericType::signed(16)));
 }
 
-/// The same behaviour holds for the smaller widths used by `i16 as i8`: `-1_i16 as i8 == -1`.
+/// The same behavior holds for the smaller widths used by `i16 as i8`: `-1_i16 as i8 == -1`.
 #[test]
 fn truncate_then_cast_recovers_negative_i16_to_i8() {
     let value = expect_value(
@@ -1023,7 +1041,7 @@ fn allocate() {
     );
     let expected = Value::Reference(ReferenceValue {
         original_id: ValueId::test_new(0),
-        element: Shared::new(None),
+        element: SharedCell::new(None),
         element_type: Arc::new(Type::field()),
         mutable: true,
     });
@@ -1060,7 +1078,7 @@ fn store() {
     );
     let expected = Value::Reference(ReferenceValue {
         original_id: ValueId::test_new(0),
-        element: Shared::new(Some(Value::bool(true))),
+        element: SharedCell::new(Some(Value::bool(true))),
         element_type: Arc::new(Type::bool()),
         mutable: true,
     });
@@ -1090,7 +1108,7 @@ fn enable_side_effects() {
     let field_zero = from_constant(0u128.into(), NumericType::NativeField);
     let expected = Value::Reference(ReferenceValue {
         original_id: ValueId::test_new(1),
-        element: Shared::new(Some(field_zero.clone())),
+        element: SharedCell::new(Some(field_zero.clone())),
         element_type: Arc::new(Type::field()),
         mutable: true,
     });
@@ -1309,7 +1327,7 @@ fn array_set_with_offset() {
 #[test]
 fn array_set_nested_array_value_is_not_shared() {
     // Regression test: an array-valued `value` stored by `array_set` must not keep
-    // sharing its nested `Shared` handle with the source array. Otherwise a later
+    // sharing its nested `SharedCell` handle with the source array. Otherwise a later
     // `array_set mut` on that source array would also mutate the earlier stored value,
     // diverging from ACIR (which copies array-set values).
     let values = expect_values_with_args(

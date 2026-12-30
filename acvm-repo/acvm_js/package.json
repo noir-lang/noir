@@ -1,6 +1,6 @@
 {
   "name": "@noir-lang/acvm_js",
-  "version": "1.0.0-beta.26",
+  "version": "1.1.0",
   "publishConfig": {
     "access": "public"
   },
@@ -38,15 +38,15 @@
   },
   "devDependencies": {
     "@esm-bundle/chai": "^4.3.4-fix.0",
-    "@web/dev-server-esbuild": "^2.0.0",
-    "@web/test-runner": "^1.0.0",
+    "@web/dev-server-esbuild": "^2.0.1",
+    "@web/test-runner": "^1.0.1",
     "@web/test-runner-playwright": "^1.0.0",
-    "chai": "^6.2.2",
-    "eslint": "^10.8.1",
-    "eslint-plugin-prettier": "^5.5.6",
-    "mocha": "^11.8.0",
-    "prettier": "3.9.6",
-    "tsx": "^4.23.12",
+    "chai": "^6.3.0",
+    "eslint": "^10.15.0",
+    "eslint-plugin-prettier": "^5.5.7",
+    "mocha": "^12.0.3",
+    "prettier": "3.10.1",
+    "tsx": "^4.23.15",
     "typescript": "^6.0.3"
   }
 }

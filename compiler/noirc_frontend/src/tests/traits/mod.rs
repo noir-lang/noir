@@ -10,6 +10,7 @@ mod trait_associated_items;
 mod trait_bounds;
 mod trait_default_methods;
 mod trait_impl_constraints;
+mod trait_impl_search;
 mod trait_impl_validation;
 mod trait_inheritance;
 mod trait_method_resolution;

@@ -427,9 +427,9 @@ impl<'context, 'string> ItemPrinter<'context, 'string> {
         self.show_generics(&type_alias.generics);
         // A numeric type alias (`type Double<let N: u32>: u32 = N * 2;`) must spell out its
         // numeric type, otherwise the right-hand side is rejected as a type expression.
-        if let Kind::Numeric(numeric_type) = type_alias.typ.kind() {
+        if let Kind::Numeric(numeric_type) = &*type_alias.typ.kind() {
             self.push_str(": ");
-            self.show_type(&numeric_type);
+            self.show_type(numeric_type);
         }
         self.push_str(" = ");
         self.show_type(&type_alias.typ);
@@ -444,26 +444,22 @@ impl<'context, 'string> ItemPrinter<'context, 'string> {
         self.push_str(&trait_.name.to_string());
         self.show_generics(&trait_.generics);
 
-        let parent_bounds: Vec<_> = trait_.parent_bounds().cloned().collect();
+        let parent_bounds: Vec<_> =
+            trait_.parent_bounds().map(|bound| bound.as_written().clone()).collect();
         if !parent_bounds.is_empty() {
             self.push_str(": ");
             self.show_trait_bounds(&parent_bounds);
         }
 
         // Filter out the parent bounds we already printed with colon syntax.
-        let self_id = trait_.self_type_typevar.id();
-        let where_only: Vec<_> = trait_
-            .where_clause
-            .iter()
-            .filter(|c| !matches!(&c.typ, Type::TypeVariable(v) if v.id() == self_id))
-            .cloned()
-            .collect();
+        let where_only: Vec<_> =
+            trait_.where_clause.iter().filter(|c| !trait_.is_self_type(&c.typ)).cloned().collect();
         self.show_where_clause(&where_only);
         self.push_str(" {\n");
         self.increase_indent();
 
         self.trait_constraints = trait_.where_clause.clone();
-        self.trait_self_typevar = Some(trait_.self_type_typevar.id());
+        self.trait_self_typevar = Some(trait_.self_param.id());
 
         let mut printed_type_or_function = false;
 
@@ -474,11 +470,11 @@ impl<'context, 'string> ItemPrinter<'context, 'string> {
 
             self.write_indent();
 
-            if let Kind::Numeric(numeric_type) = associated_type.kind() {
+            if let Kind::Numeric(numeric_type) = &*associated_type.kind() {
                 self.push_str("let ");
                 self.push_str(&associated_type.name);
                 self.push_str(": ");
-                self.show_type(&numeric_type);
+                self.show_type(numeric_type);
             } else {
                 self.push_str("type ");
                 self.push_str(&associated_type.name);
@@ -554,11 +550,12 @@ impl<'context, 'string> ItemPrinter<'context, 'string> {
 
         self.push_str(" for ");
         self.show_type(&trait_impl.typ);
-        self.show_where_clause(&trait_impl.where_clause);
+        let where_clause = self.interner.get_where_clause_for_impl(trait_impl_id);
+        self.show_where_clause(where_clause);
         self.push_str(" {\n");
         self.increase_indent();
 
-        self.trait_constraints.clone_from(&trait_impl.where_clause);
+        self.trait_constraints = where_clause.to_vec();
 
         self.self_type = Some(trait_impl.typ.clone());
 
@@ -571,7 +568,7 @@ impl<'context, 'string> ItemPrinter<'context, 'string> {
 
             self.write_indent();
 
-            if let Kind::Numeric(numeric_type) = named_type.typ.kind() {
+            if let Kind::Numeric(numeric_type) = &*named_type.typ.kind() {
                 self.push_str("let ");
                 self.push_str(&named_type.name.to_string());
                 self.push_str(": ");
@@ -580,14 +577,14 @@ impl<'context, 'string> ItemPrinter<'context, 'string> {
                 // the whole declaration — annotation, value and the value's type suffix —
                 // since the value is a numeric type expression subject to the same rule.
                 let self_type = self.self_type.take();
-                self.show_type(&numeric_type);
+                self.show_type(numeric_type);
                 self.push_str(" = ");
                 // An unsuffixed literal in this position is checked as `u32`, so a constant
                 // of any other numeric type needs its type suffix.
                 if let Type::Constant(constant) = named_type.typ.follow_bindings() {
                     self.push_str(&constant.to_string());
                     self.push('_');
-                    self.show_type(&numeric_type);
+                    self.show_type(numeric_type);
                 } else {
                     self.show_type(&named_type.typ);
                 }
@@ -1018,7 +1015,7 @@ impl<'context, 'string> ItemPrinter<'context, 'string> {
                 match &typ {
                     Type::TypeVariable(type_var)
                     | Type::NamedGeneric(NamedGeneric { type_var, .. })
-                        if type_var.borrow().is_unbound() =>
+                        if type_var.binding().is_unbound() =>
                     {
                         false
                     }

@@ -93,14 +93,15 @@ impl<'f> Validator<'f> {
     /// Enforces that every narrowing cast is preceded by an instruction that
     /// guarantees the value being cast fits into the destination type.
     ///
-    /// A `Cast` lowers to an assertion that the value fits in the destination
-    /// type (see the SSA interpreter's handling of [`Instruction::Cast`], which
-    /// errors when the value does not fit), so a *narrowing* cast — one whose
-    /// source type can hold values that do not fit in the destination — is only
-    /// sound when an earlier instruction has already constrained the value. A
-    /// raw narrowing cast on e.g. a program input would otherwise let a value
-    /// that should fail to convert slip through, and downstream passes are then
-    /// free to drop the now-dead failing cast (see the cast-chain simplifier).
+    /// A `Cast` relabels the value's type without checking that it fits: ACIR
+    /// emits no opcode for it, the SSA interpreter keeps the field element (see
+    /// its handling of [`Instruction::Cast`]), and Brillig truncates to the
+    /// destination bit size. So a *narrowing* cast — one whose source type can
+    /// hold values that do not fit in the destination — is only well-defined
+    /// when an earlier instruction has already constrained the value. A raw
+    /// narrowing cast on e.g. a program input would otherwise give a value
+    /// outside its type, on which the backends disagree, and downstream passes
+    /// are free to fold the cast away (see the cast-chain simplifier).
     ///
     /// The value being cast must therefore be one of:
     /// 1. A value that was range-checked to a bit size that fits the destination.
@@ -113,8 +114,8 @@ impl<'f> Validator<'f> {
     /// initial SSA gen to mirror the instruction simplifier and other logic that
     /// could be accepted as a safe cast.
     ///
-    /// Widening casts, identity casts, and casts to `Field` cannot fail and are
-    /// not checked.
+    /// Widening casts, identity casts, and casts to `Field` keep an in-range value
+    /// in range, so they are not checked.
     fn validate_narrowing_cast_invariant(&mut self, instruction_id: InstructionId) {
         let dfg = &self.function.dfg;
 
@@ -294,6 +295,18 @@ impl<'f> Validator<'f> {
                          arithmetic with an explicit 2^bit_size addition), or its expansion would \
                          produce a forbidden Truncate of the unchecked Sub."
                     );
+                }
+            }
+            Instruction::Not(value) => {
+                let value_type = dfg.type_of_value(*value);
+                if *value_type == Type::field() {
+                    // ACIR lowers `not` as `2^bit_size - 1 - x`, and a field's bit size is the
+                    // modulus' — there is no such constant. The frontend, the SSA interpreter and
+                    // Brillig all decline `!` on a field for the same reason.
+                    panic!("Cannot use `not` with field elements");
+                }
+                if !value_type.is_numeric() {
+                    panic!("Not operand must be numeric, got {value_type}");
                 }
             }
             Instruction::ArrayGet { array, index, .. }
@@ -504,9 +517,7 @@ impl<'f> Validator<'f> {
                 assert_u1(&condition_type, "enable_side_effects condition");
             }
             Instruction::DecrementRc { .. } => {
-                panic!(
-                    "DecrementRc instructions unexpectedly emitted. Add back the `remove_paired_rc` pass if emitting these instructions."
-                );
+                panic!("DecrementRc instructions unexpectedly emitted");
             }
             _ => (),
         }
@@ -905,6 +916,34 @@ impl<'f> Validator<'f> {
                 assert_eq!(
                     result_length, input_length,
                     "aes128_encrypt input length must match output length"
+                );
+            }
+            BlackBoxFunc::AES256Encrypt => {
+                // fn aes256_encrypt_padded_input<let N: u32>(
+                //     input: [u8; N],  // N must be a multiple of 16
+                //     iv: [u8; 16],
+                //     key: [u8; 32],
+                // ) -> [u8; N] {}
+                let (input_type, iv_type, key_type) =
+                    self.assert_three_arguments(arguments, "aes256_encrypt");
+
+                let input_length = assert_u8_array(&input_type, "aes256_encrypt input");
+                assert!(
+                    input_length.is_multiple_of(16),
+                    "aes256_encrypt input length must be a multiple of 16"
+                );
+
+                let iv_length = assert_u8_array(&iv_type, "aes256_encrypt iv");
+                assert_array_length(iv_length, 16, "aes256_encrypt iv");
+
+                let key_length = assert_u8_array(&key_type, "aes256_encrypt key");
+                assert_array_length(key_length, 32, "aes256_encrypt key");
+
+                let result_type = self.assert_one_result(instruction, "aes256_encrypt");
+                let result_length = assert_u8_array(&result_type, "aes256_encrypt output");
+                assert_eq!(
+                    result_length, input_length,
+                    "aes256_encrypt input length must match output length"
                 );
             }
             BlackBoxFunc::Blake2s | BlackBoxFunc::Blake3 => {
@@ -1490,8 +1529,9 @@ pub(crate) fn validate_no_acir_memory_ops(ssa: &Ssa) -> crate::errors::RtResult<
 
 /// Returns the destination bit size when casting `source` to `target` is a
 /// narrowing cast — one where the source may hold values that do not fit in the
-/// destination, so the cast can fail at runtime. Returns `None` when the cast is
-/// always safe (widening, identity, or a cast to `Field`).
+/// destination, so the result may not fit the destination. Returns `None` when
+/// an in-range value always stays in range (widening, identity, or a cast to
+/// `Field`).
 ///
 /// Every numeric value is represented as a field element in `[0, 2^bit_size)`
 /// (signed values are stored in two's complement and zero-extended — see the
@@ -1556,7 +1596,9 @@ fn assert_array<'a>(typ: &'a Type, object: &str) -> (&'a Arc<Vec<Type>>, u32) {
     (elements, length.0)
 }
 
-fn assert_u1_array(typ: &Type, object: &str) -> u32 {
+/// Asserts that `typ` is an array with a single element type accepted by `assert_element`, and
+/// returns its length.
+fn assert_numeric_array(typ: &Type, object: &str, assert_element: fn(&Type, &str)) -> u32 {
     let (elements, length) = assert_array(typ, object);
     assert_eq!(
         elements.len(),
@@ -1564,56 +1606,28 @@ fn assert_u1_array(typ: &Type, object: &str) -> u32 {
         "Expected {object} to be an array of length 1, not {}",
         elements.len()
     );
-    assert_u1(&elements[0], &format!("{object} array element"));
+    assert_element(&elements[0], &format!("{object} array element"));
     length
+}
+
+fn assert_u1_array(typ: &Type, object: &str) -> u32 {
+    assert_numeric_array(typ, object, assert_u1)
 }
 
 fn assert_u8_array(typ: &Type, object: &str) -> u32 {
-    let (elements, length) = assert_array(typ, object);
-    assert_eq!(
-        elements.len(),
-        1,
-        "Expected {object} to be an array of length 1, not {}",
-        elements.len()
-    );
-    assert_u8(&elements[0], &format!("{object} array element"));
-    length
+    assert_numeric_array(typ, object, assert_u8)
 }
 
 fn assert_u32_array(typ: &Type, object: &str) -> u32 {
-    let (elements, length) = assert_array(typ, object);
-    assert_eq!(
-        elements.len(),
-        1,
-        "Expected {object} to be an array of length 1, not {}",
-        elements.len()
-    );
-    assert_u32(&elements[0], &format!("{object} array element"));
-    length
+    assert_numeric_array(typ, object, assert_u32)
 }
 
 fn assert_u64_array(typ: &Type, object: &str) -> u32 {
-    let (elements, length) = assert_array(typ, object);
-    assert_eq!(
-        elements.len(),
-        1,
-        "Expected {object} to be an array of length 1, not {}",
-        elements.len()
-    );
-    assert_u64(&elements[0], &format!("{object} array element"));
-    length
+    assert_numeric_array(typ, object, assert_u64)
 }
 
 fn assert_field_array(typ: &Type, object: &str) -> u32 {
-    let (elements, length) = assert_array(typ, object);
-    assert_eq!(
-        elements.len(),
-        1,
-        "Expected {object} to be an array of length 1, not {}",
-        elements.len()
-    );
-    assert_field(&elements[0], &format!("{object} array element"));
-    length
+    assert_numeric_array(typ, object, assert_field)
 }
 
 fn assert_array_length(actual_length: u32, expected_length: u32, object: &str) {
@@ -2964,6 +2978,34 @@ mod tests {
         let _ = Ssa::from_str(src).unwrap();
     }
 
+    /// ACIR lowers `not` as `2^bit_size - 1 - x`; for a field that constant does not exist, and
+    /// building it aborts the compiler in `power_of_two`. The frontend, the SSA interpreter and
+    /// Brillig all decline `!` on a field, so the validator has to as well.
+    #[test]
+    #[should_panic(expected = "Cannot use `not` with field elements")]
+    fn not_on_field_has_incorrect_type() {
+        let src = "
+        acir(inline) fn main f0 {
+          b0(v0: Field):
+            v1 = not v0
+            return v1
+        }
+        ";
+        let _ = Ssa::from_str(src).unwrap();
+    }
+
+    #[test]
+    fn not_on_integer_is_accepted() {
+        let src = "
+        acir(inline) fn main f0 {
+          b0(v0: u8):
+            v1 = not v0
+            return v1
+        }
+        ";
+        let _ = Ssa::from_str(src).unwrap();
+    }
+
     #[test]
     #[should_panic(expected = "Cannot use `or` with field elements")]
     fn bitwise_or_has_incorrect_type() {
@@ -3104,6 +3146,19 @@ mod tests {
 
         }
 
+        ";
+        let _ = Ssa::from_str(src).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "StrAsBytes argument array element must be u8, not u32")]
+    fn str_as_bytes_with_wrong_array_element_type() {
+        let src = "
+        acir(inline) fn main f0 {
+            b0(v0: [u32; 3]):
+              v1 = call str_as_bytes(v0) -> [u8; 3]
+              return v1
+        }
         ";
         let _ = Ssa::from_str(src).unwrap();
     }
@@ -3630,52 +3685,6 @@ mod tests {
         }
         ";
         let _ = Ssa::from_str(src).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "store value should have type Field, not u32")]
-    fn disallows_store_with_wrong_type() {
-        let src = "
-        acir(inline) pure fn main f0 {
-          b0():
-            v0 = allocate -> &mut Field
-            store u32 1 at v0
-            return
-        }
-        ";
-        let _ = Ssa::from_str(src).unwrap();
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "Number of arguments in jmp must match number of block parameters")]
-    fn detects_terminator_argument_arity_mismatch() {
-        let src = "
-        acir(inline) fn main f0 {
-          b0():
-            jmp b1()
-          b1(v0: Field):
-            return
-        }
-        ";
-        let ssa = Ssa::from_str_no_validation(src).unwrap();
-        super::validate_terminators(ssa.main());
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "Argument type in jmp must match block parameter type")]
-    fn detects_terminator_argument_type_mismatch() {
-        let src = "
-        acir(inline) fn main f0 {
-          b0():
-            jmp b1(u1 1)
-          b1(v0: Field):
-            return
-        }
-        ";
-        let ssa = Ssa::from_str_no_validation(src).unwrap();
-        super::validate_terminators(ssa.main());
     }
 
     #[test]

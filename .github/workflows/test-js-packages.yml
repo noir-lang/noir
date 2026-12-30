@@ -23,6 +23,9 @@ env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
+  # The critical libraries to check for correctness. Those whose test suites are timed (`timeout`
+  # above 20 seconds) are checked and timed in `reports.yml`, except in the merge queue, where
+  # `reports.yml` doesn't run and every library is checked here.
   critical-library-list:
     name: Load critical library list
     runs-on: ubuntu-22.04
@@ -35,25 +38,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Libraries whose test suites are timed are tested in `reports.yml`, which doesn't run in the
+      # merge queue, so the merge queue tests them all here.
       - name: Build list of libraries
         id: get_critical_libraries
         run: |
-          set -euo pipefail
-          LIBRARIES=$(yq ./EXTERNAL_NOIR_LIBRARIES.yml -o json | jq -c '.libraries | map({ repo, ref, path: (.path // ""), timeout:(.timeout // 2), nargo_args })')
-          if [ -z "$LIBRARIES" ] || [ "$LIBRARIES" = "null" ]; then
-            echo "::error::Failed to parse EXTERNAL_NOIR_LIBRARIES.yml — got empty or null library list"
-            exit 1
-          fi
-          NUM_LIBS=$(echo "$LIBRARIES" | jq 'length')
-          if [ "$NUM_LIBS" -eq 0 ]; then
-            echo "::error::EXTERNAL_NOIR_LIBRARIES.yml parsed successfully but contains no libraries"
-            exit 1
-          fi
-          echo "Parsed $NUM_LIBS libraries from EXTERNAL_NOIR_LIBRARIES.yml"
+          LIBRARIES=$(.github/scripts/critical-library-list.sh "$KIND")
           echo "libraries=$LIBRARIES"
           echo "libraries=$LIBRARIES" >> $GITHUB_OUTPUT
         env:
-          GH_TOKEN: ${{ github.token }}
+          KIND: ${{ github.event_name == 'merge_group' && 'all' || 'untimed' }}
 
   yarn-lock:
     runs-on: ubuntu-22.04
@@ -94,9 +88,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup toolchain
-        uses: dtolnay/rust-toolchain@1.89.0
+        uses: dtolnay/rust-toolchain@1.100.0
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: x86_64-unknown-linux-gnu
           cache-on-failure: true
@@ -108,7 +102,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}
           path: ./target/release/${{ matrix.name }}
@@ -125,9 +119,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup toolchain
-        uses: dtolnay/rust-toolchain@1.89.0
+        uses: dtolnay/rust-toolchain@1.100.0
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: noirc-abi
           cache-on-failure: true
@@ -142,7 +136,7 @@ jobs:
         run: just build-package @noir-lang/noirc_abi
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: noirc_abi_wasm
           path: |
@@ -161,9 +155,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup toolchain
-        uses: dtolnay/rust-toolchain@1.89.0
+        uses: dtolnay/rust-toolchain@1.100.0
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: noir-wasm
           cache-on-failure: true
@@ -181,7 +175,7 @@ jobs:
         run: just build-package @noir-lang/noir_wasm
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: noir_wasm
           path: |
@@ -200,9 +194,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup toolchain
-        uses: dtolnay/rust-toolchain@1.89.0
+        uses: dtolnay/rust-toolchain@1.100.0
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: acvm-js
           cache-on-failure: true
@@ -219,7 +213,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: acvm-js
           path: |
@@ -240,7 +234,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: acvm-js
           path: ./acvm-repo/acvm_js
@@ -304,7 +298,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: acvm-js
           path: ./acvm-repo/acvm_js
@@ -330,7 +324,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download wasm package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: noirc_abi_wasm
           path: ./tooling/noirc_abi_wasm
@@ -369,13 +363,13 @@ jobs:
           name: nargo
 
       - name: Download artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: acvm-js
           path: ./acvm-repo/acvm_js
 
       - name: Download wasm package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: noirc_abi_wasm
           path: ./tooling/noirc_abi_wasm
@@ -406,7 +400,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download wasm package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: noir_wasm
           path: ./compiler/wasm
@@ -453,13 +447,13 @@ jobs:
           name: nargo
 
       - name: Download acvm_js package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: acvm-js
           path: ./acvm-repo/acvm_js
 
       - name: Download noirc_abi package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: noirc_abi_wasm
           path: ./tooling/noirc_abi_wasm
@@ -474,6 +468,11 @@ jobs:
 
       - name: Build noir_js
         run: just build-package @noir-lang/noir_js
+
+      # The tests run the sources through `tsx`, which does not type-check,
+      # so build with `tsc` as `publish-es-packages` does.
+      - name: Build noir_codegen
+        run: just build-package @noir-lang/noir_codegen
 
       - name: Run noir_codegen tests
         run: yarn workspace @noir-lang/noir_codegen test
@@ -502,19 +501,19 @@ jobs:
           name: nargo
 
       - name: Download acvm_js package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: acvm-js
           path: ./acvm-repo/acvm_js
 
       - name: Download noir_wasm package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: noir_wasm
           path: ./compiler/wasm
 
       - name: Download noirc_abi package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: noirc_abi_wasm
           path: ./tooling/noirc_abi_wasm
@@ -548,19 +547,19 @@ jobs:
   #       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
   #     - name: Download acvm_js package artifact
-  #       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+  #       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
   #       with:
   #         name: acvm-js
   #         path: ./acvm-repo/acvm_js
 
   #     - name: Download noir_wasm package artifact
-  #       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+  #       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
   #       with:
   #         name: noir_wasm
   #         path: ./compiler/wasm
 
   #     - name: Download noirc_abi package artifact
-  #       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+  #       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
   #       with:
   #         name: noirc_abi_wasm
   #         path: ./tooling/noirc_abi_wasm
@@ -597,7 +596,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Foundry
-        uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.3.3
 
@@ -638,13 +637,13 @@ jobs:
           name: noir-profiler
 
       - name: Download acvm_js package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: acvm-js
           path: ./acvm-repo/acvm_js
 
       - name: Download noirc_abi package artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: noirc_abi_wasm
           path: ./tooling/noirc_abi_wasm
@@ -726,15 +725,6 @@ jobs:
       - name: Compare test results
         run: .github/scripts/check_test_results.sh .github/critical_libraries_status/${{ matrix.repo }}/${{ matrix.path }}.failures.jsonl .github/critical_libraries_status/${{ matrix.repo }}/${{ matrix.path }}.actual.jsonl
 
-      - name: Upload test report
-        if: ${{ matrix.timeout > 20 }} # We want to avoid recording benchmarking for a ton of tiny libraries, these should be covered with aggressive timeouts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: ${{ steps.test_report_name.outputs.test_report_name }}
-          path: ${{ steps.test_report_name.outputs.test_report_name }}.json
-          retention-days: 3
-          overwrite: true
-
       - name: Check test time limit
         run: |
           TIME=$(jq '.[0].value' ${{ steps.test_report_name.outputs.test_report_name }}.json)
@@ -784,54 +774,95 @@ jobs:
           sed -i '/^compiler_version/d' ./**/Nargo.toml
 
       - name: Run nargo compile
-        working-directory: ./test-repo/noir-projects/labs/noir-contracts
+        working-directory: ./test-repo/noir-projects/fnd/noir-contracts
         run: nargo compile --inliner-aggressiveness 0
 
-  upload_critical_library_report:
-    name: Upload critical library report
-    needs: [external-repo-checks]
-    # We want this job to run even if one variation of the matrix in `external-repo-checks` fails
-    if: always()
+  # aztec-nr and the application contracts live in aztec-node, which aztec-packages carries as
+  # its `labs/` submodule plus a patch series (`labs-patches/*.patch`) of fixes that have not
+  # landed upstream yet. This job rebuilds that tree the way aztec-packages does: the submodule
+  # at the pinned gitlink, the patch series on top, and the manifests' aztec-packages git
+  # dependencies rewritten to point at the same aztec-packages checkout.
+  #
+  # The diagnostics are compared against the snapshots in `.github/aztec_node_status/` rather than
+  # required to be empty, so a PR that is expected to break aztec-node records the new errors
+  # there instead of disabling this job. The nargo flags match the ones aztec-node builds with.
+  compile-aztec-node-contracts:
+    name: Compile aztec-node `aztec-nr` and `noir-contracts`
+    needs: [build-binaries]
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     permissions:
-      pull-requests: write
-      # deployments permission to deploy GitHub pages website
-      deployments: write
-      # contents permission to update benchmark contents in gh-pages branch
-      contents: write
-
+      contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Download matrix test reports
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          pattern: test_report_*
-          path: ./reports
-          merge-multiple: true
+          # Note that we are checking out into a sub-directory, which affects action paths.
+          path: noir-repo
 
-      - name: Merge test reports using jq
+      - name: Resolve pinned aztec-packages commit
+        id: aztec-commit
+        run: echo "commit=$(yq '.define' ./noir-repo/EXTERNAL_NOIR_LIBRARIES.yml)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: AztecProtocol/aztec-packages
+          ref: ${{ steps.aztec-commit.outputs.commit }}
+          path: test-repo
+          persist-credentials: false
+
+      - name: Check out `labs/` and apply the labs patch series
+        working-directory: ./test-repo
+        run: ./labs-patches/bootstrap.sh apply
+
+      - name: Point aztec-node manifests at the aztec-packages checkout
+        working-directory: ./test-repo/labs
+        run: node ./labs-aztec-toolchain/pins.mjs use-local "$GITHUB_WORKSPACE/test-repo"
+
+      - name: Download nargo binary
+        uses: ./noir-repo/.github/actions/download-binary
+        with:
+          name: nargo
+
+      - name: Remove requirements on compiler version
+        working-directory: ./test-repo
         run: |
           # Github actions seems to not expand "**" in globs by default.
           shopt -s globstar
-          jq --slurp '. | flatten' ./reports/* | tee test_bench.json
+          sed -i '/^compiler_version/d' ./**/Nargo.toml
 
-      - name: Store benchmark result
-        # We don't run this step on external PRs
-        if: github.ref == 'refs/heads/master' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: benchmark-action/github-action-benchmark@52576c92bccf6ac60c8223ec7eb2565637cae9ba
+      - name: Run nargo check on aztec-nr
+        id: check-aztec-nr
+        working-directory: ./test-repo/labs/noir-projects/aztec-nr
+        run: |
+          "$GITHUB_WORKSPACE/noir-repo/.github/scripts/check-nargo-stderr.sh" \
+            "$GITHUB_WORKSPACE/noir-repo/.github/aztec_node_status/aztec-nr.stderr" \
+            "$RUNNER_TEMP/aztec-node-status/aztec-nr.stderr" \
+            nargo check --deny-warnings
+        env:
+          STRIP_PREFIX: ${{ github.workspace }}/test-repo/
+
+      - name: Run nargo compile on noir-contracts
+        # Also runs when only the aztec-nr check failed, so that both diffs are reported.
+        if: ${{ !cancelled() && (success() || steps.check-aztec-nr.outcome == 'failure') }}
+        working-directory: ./test-repo/labs/noir-projects/noir-contracts
+        run: |
+          "$GITHUB_WORKSPACE/noir-repo/.github/scripts/check-nargo-stderr.sh" \
+            "$GITHUB_WORKSPACE/noir-repo/.github/aztec_node_status/noir-contracts.stderr" \
+            "$RUNNER_TEMP/aztec-node-status/noir-contracts.stderr" \
+            nargo compile --inliner-aggressiveness 0 --skip-underconstrained-check --skip-brillig-constraints-check --deny-warnings
+        env:
+          STRIP_PREFIX: ${{ github.workspace }}/test-repo/
+
+      - name: Upload actual diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: "Test Suite Duration"
-          tool: "customSmallerIsBetter"
-          output-file-path: ./test_bench.json
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          # We want this to only run on master to avoid garbage data from PRs being added.
-          auto-push: ${{ github.ref == 'refs/heads/master' }}
-          alert-threshold: "120%"
-          comment-on-alert: false
-          comment-always: ${{ contains( github.event.pull_request.labels.*.name, 'bench-show') }}
-          fail-on-alert: false
-          max-items-in-chart: 50
+          name: aztec-node-status
+          path: ${{ runner.temp }}/aztec-node-status
+          retention-days: 3
+          if-no-files-found: ignore
 
   test-nargo-doc:
     needs: [build-binaries]
@@ -853,13 +884,19 @@ jobs:
       - name: nargo doc on stdlib
         working-directory: ./noir_stdlib
         run: |
-          nargo doc
+          nargo doc --deny-warnings
           rm -rf ./docs
           mv ./target/docs .
           if ! git diff --exit-code; then
             echo "nargo doc produced changes on noir_stdlib. Please run `just stdlib-doc`, then commit and push any changes."
             exit 1
           fi
+
+      - name: Check every public stdlib item is documented
+        run: ./scripts/stdlib_doc_inventory.py --check
+
+      - name: Run stdlib doc comment examples
+        run: ./scripts/check_stdlib_doc_examples.py --nargo nargo
 
   # This is a job which depends on all test jobs and reports the overall status.
   # This allows us to add/remove test jobs without having to update the required workflows.
@@ -880,7 +917,8 @@ jobs:
       #- test-integration-browser
       - test-nargo-doc
       - test-examples
-      - compile-noir-contracts
+      # - compile-noir-contracts
+      - compile-aztec-node-contracts
     permissions:
       contents: read
 

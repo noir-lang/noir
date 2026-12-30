@@ -173,10 +173,6 @@ pub enum InternalError {
         actual: usize,
     },
     #[error(
-        "`truncate {value_id} to 0 bits, max_bit_size: {max_bit_size}` has invalid bit size 0. This should only be possible in malformed SSA."
-    )]
-    TruncateToZeroBits { value_id: ValueId, max_bit_size: u32 },
-    #[error(
         "`range_check {value_id} to 0 bits` has invalid bit size 0. This should only be possible in malformed SSA."
     )]
     RangeCheckToZeroBits { value_id: ValueId },
@@ -240,5 +236,5 @@ pub enum InternalError {
 
 /// Format the message of a `constrain` instruction so that we can print it.
 fn constraint_message(msg: &Option<String>) -> String {
-    msg.as_ref().map(|msg| format!(", \"{msg}\"")).unwrap_or_default()
+    msg.as_ref().map_or_default(|msg| format!(", \"{msg}\""))
 }
