@@ -705,18 +705,17 @@ mod tests {
                 v3 = cast v2 as u32
                 v4 = cast v3 as u64
                 v5 = cast v1 as Field
-                v7 = call to_le_bits(v5) -> [u1; 1]
-                v9 = array_get v7, index u32 0 -> u1
-                v10 = not v9
-                v11 = cast v9 as Field
-                v12 = cast v10 as Field
-                v14 = mul Field 2, v11
-                v15 = add v12, v14
-                v16 = cast v0 as Field
-                v17 = mul v16, v15
-                v18 = truncate v17 to 64 bits, max_bit_size: 65
-                v19 = cast v18 as u64
-                return v19
+                v6 = make_array [v1] : [u1; 1]
+                v7 = not v1
+                v8 = cast v1 as Field
+                v9 = cast v7 as Field
+                v11 = mul Field 2, v8
+                v12 = add v9, v11
+                v13 = cast v0 as Field
+                v14 = mul v13, v12
+                v15 = truncate v14 to 64 bits, max_bit_size: 65
+                v16 = cast v15 as u64
+                return v16
             }
             ");
         }
