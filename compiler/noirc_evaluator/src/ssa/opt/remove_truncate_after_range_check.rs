@@ -6,17 +6,12 @@
 //! The same bound is also learned from a bitwise `and` with a constant mask:
 //! the result fits in the mask's bit length (`x & 123` fits in 7 bits, since `123 < 2^7`).
 
-use acvm::AcirField;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::ssa::{
     ir::{
-        cfg::ControlFlowGraph,
-        dom::DominatorTree,
-        function::Function,
-        instruction::{Binary, BinaryOp, Instruction},
-        post_order::PostOrder,
-        value::ValueId,
+        cfg::ControlFlowGraph, dom::DominatorTree, function::Function, instruction::Instruction,
+        post_order::PostOrder, value::ValueId,
     },
     ssa_gen::Ssa,
 };
@@ -36,6 +31,9 @@ impl Ssa {
 
 impl Function {
     fn remove_truncate_after_range_check(&mut self) {
+        use crate::ssa::ir::instruction::{Binary, BinaryOp};
+        use acvm::AcirField;
+
         let cfg = ControlFlowGraph::with_function(self);
         let post_order = PostOrder::with_cfg(&cfg);
         let dom_tree = DominatorTree::with_cfg_and_post_order(&cfg, &post_order);
