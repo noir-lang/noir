@@ -12,7 +12,7 @@ use acvm::acir::{
     AcirField, BlackBoxFunc,
     brillig::lengths::{FlattenedLength, SemanticLength},
     circuit::{
-        AssertionPayload, ErrorSelector, ExpressionOrMemory, Opcode,
+        AssertionPayload, ErrorSelector, ExpressionOrMemory, Opcode, OpcodeLocation,
         opcodes::{AcirFunctionId, BlockId, BlockType, MemOp},
     },
     native_types::{Expression, Witness},
@@ -99,6 +99,18 @@ impl<F: AcirField> AcirContext<F> {
                     .expect("ICE - cannot extract a witness")
             })
             .collect()
+    }
+
+    /// Returns each witness that has been constrained to hold a constant value, paired with that
+    /// value.
+    ///
+    /// Whenever a constant [`AcirVar`] is materialized into a [`Witness`] (e.g. to be used as the
+    /// index of a memory operation) it is recorded in `constant_witnesses`. This exposes that map so
+    /// the post-ACIR check can tell whether a memory-op index is a compile-time constant and what
+    /// its value is.
+    #[cfg(debug_assertions)]
+    pub(crate) fn constant_witness_values(&self) -> impl Iterator<Item = (Witness, F)> + '_ {
+        self.constant_witnesses.iter().map(|(value, witness)| (*witness, *value))
     }
 
     /// Adds a constant to the context and assigns a Variable to represent it
@@ -257,6 +269,14 @@ impl<F: AcirField> AcirContext<F> {
     pub(crate) fn is_constant_one(&self, var: &AcirVar) -> bool {
         match self.vars.get(var) {
             Some(AcirVarData::Const(field)) => field.is_one(),
+            _ => false,
+        }
+    }
+
+    /// True if the given `AcirVar` refers to a constant zero value
+    pub(crate) fn is_constant_zero(&self, var: &AcirVar) -> bool {
+        match self.vars.get(var) {
+            Some(AcirVarData::Const(field)) => field.is_zero(),
             _ => false,
         }
     }
@@ -1347,6 +1367,35 @@ impl<F: AcirField> AcirContext<F> {
         id
     }
 
+    /// The index the next opcode pushed will take, for delimiting a range of opcodes to search
+    /// with [`AcirContext::attach_payload_to_first_memory_op`].
+    pub(crate) fn next_opcode_index(&self) -> usize {
+        self.acir_ir.opcodes.len()
+    }
+
+    /// Attaches `payload` to the first memory operation pushed at or after opcode `start`,
+    /// returning it unattached when that range holds none.
+    ///
+    /// The solver runs opcodes in order, so of the memory ops an array access lowers to, the
+    /// first is the one whose bounds check fails first and the one a message describing that
+    /// failure belongs on. Callers delimit the range so that it holds only ops indexed by the
+    /// access's own index, and pass an unattached payload on to the range that does.
+    pub(crate) fn attach_payload_to_first_memory_op(
+        &mut self,
+        start: usize,
+        payload: Option<AssertionPayload<F>>,
+    ) -> Option<AssertionPayload<F>> {
+        let payload = payload?;
+        let Some(offset) = self.acir_ir.opcodes[start..]
+            .iter()
+            .position(|opcode| matches!(opcode, Opcode::MemoryOp { .. }))
+        else {
+            return Some(payload);
+        };
+        self.acir_ir.attach_assertion_payload_at(OpcodeLocation::Acir(start + offset), payload);
+        None
+    }
+
     /// Returns a Variable that is constrained to be the result of reading
     /// from the memory `block_id` at the given `index`.
     pub(crate) fn read_from_memory(
@@ -1506,6 +1555,20 @@ impl<F: AcirField> AcirContext<F> {
     ) -> AssertionPayload<F> {
         self.acir_ir.generate_assertion_message_payload(message)
     }
+
+    /// Builds the payload of an out-of-bounds failure reported in an array's logical coordinates,
+    /// rendering as `Index out of bounds, array has size <array_len>, but index was <index>`.
+    ///
+    /// `index` is an expression for the logical index, evaluated by the solver over the witness
+    /// map once the memory op it is attached to has already failed its bounds check. It is data,
+    /// not a constraint: it adds no opcode and no witness of its own.
+    pub(crate) fn generate_index_out_of_bounds_payload(
+        &mut self,
+        index: Expression<F>,
+        array_len: u32,
+    ) -> AssertionPayload<F> {
+        self.acir_ir.generate_index_out_of_bounds_payload(index, array_len)
+    }
 }
 
 /// Returns an `F` representing the value `2**power`
@@ -1614,7 +1677,7 @@ mod tests {
 
         let mut context = AcirContext::<FieldElement>::new(BrilligStdLib::default());
         let var = context.add_constant(FieldElement::one());
-        let value = AcirValue::Array(im::vector![AcirValue::Var(var, NumericType::NativeField)]);
+        let value = AcirValue::Array(imbl::vector![AcirValue::Var(var, NumericType::NativeField)]);
 
         // Claim a flattened length of 2 but provide only a single value.
         let result = context.initialize_array(

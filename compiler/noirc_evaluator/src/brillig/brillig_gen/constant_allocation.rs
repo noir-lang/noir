@@ -149,10 +149,9 @@ impl ConstantAllocation {
         func: &Function,
     ) -> BasicBlockId {
         // Find the common dominator of all the blocks where the constant is used.
-        let common_dominator = used_in_blocks
-            .iter()
-            .copied()
-            .reduce(|a, b| self.dominator_tree.common_dominator(a, b))
+        let common_dominator = self
+            .dominator_tree
+            .common_dominator_of_all(used_in_blocks.iter().copied())
             .expect("At least one block must use the constant");
 
         // A `Value::NumericConstant` is safe to hoist outside of any loop.

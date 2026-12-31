@@ -15,7 +15,7 @@ use acir::{
 use acir::{InvalidInputBitSize, parse_opcodes};
 
 use acvm::pwg::{ACVM, ACVMStatus, ErrorLocation, ForeignCallWaitInfo, OpcodeResolutionError};
-use acvm_blackbox_solver::StubbedBlackBoxSolver;
+use acvm_blackbox_solver::{StubbedBlackBoxSolver, keccakf1600};
 use bn254_blackbox_solver::Bn254BlackBoxSolver;
 use brillig_vm::brillig::HeapValueType;
 
@@ -1007,13 +1007,15 @@ prop_compose! {
         -> (Vec<ConstantOrWitness>, Vec<ConstantOrWitness>) {
         let (_size, patch_location, patch_value) = size_and_patch;
         let (inputs, distinct_inputs) = inputs_distinct_inputs;
-        let modulus = if let Some(max_input_bits) = max_input_bits {
-            1u128 << max_input_bits
-        } else {
-            1
-        };
-        let to_input = |(x, use_constant)| {
-            (FieldElement::from(x % modulus), use_constant)
+        // `None` means the operation puts no bound on its inputs, so they are drawn from the whole
+        // `u128` range. Reducing them modulo 1 instead would make every generated input 0.
+        let modulus = max_input_bits.map(|max_input_bits| 1u128 << max_input_bits);
+        let to_input = |(x, use_constant): (u128, bool)| {
+            let x = match modulus {
+                Some(modulus) => x % modulus,
+                None => x,
+            };
+            (FieldElement::from(x), use_constant)
         };
         let inputs: Vec<_> = inputs.into_iter().map(to_input).collect();
         let mut distinct_inputs: Vec<_> = distinct_inputs.into_iter().map(to_input).collect();
@@ -1024,8 +1026,14 @@ prop_compose! {
             let positive_patch_value = std::cmp::max(patch_value, 1);
             if distinct_inputs_len != 0 {
                 let previous_input = &mut distinct_inputs[patch_location % distinct_inputs_len].0;
-                let patched_input: BigUint = (*previous_input + FieldElement::from(positive_patch_value)).into_repr().into();
-                *previous_input = FieldElement::from_be_bytes_reduce(&(patched_input % BigUint::from(modulus)).to_bytes_be());
+                let patched_input = BigUint::from_bytes_be(
+                    &(*previous_input + FieldElement::from(positive_patch_value)).to_be_bytes(),
+                );
+                let patched_input = match modulus {
+                    Some(modulus) => patched_input % BigUint::from(modulus),
+                    None => patched_input,
+                };
+                *previous_input = FieldElement::from_be_bytes_reduce(&patched_input.to_bytes_be());
             } else {
                 distinct_inputs.push((FieldElement::zero(), true));
             }
@@ -1119,6 +1127,60 @@ fn keccakf1600_zeros() {
     .collect();
 
     assert_eq!(results, Ok(expected_results));
+}
+
+/// Runs a single Keccakf1600 opcode over the given 25 input lanes (as witnesses) and
+/// returns the ACVM status plus the finalized witness map so tests can inspect outputs.
+fn run_keccakf1600(
+    input_lanes: [FieldElement; 25],
+) -> (ACVMStatus<FieldElement>, WitnessMap<FieldElement>) {
+    let solver = Bn254BlackBoxSolver;
+
+    let inputs: Box<[FunctionInput<FieldElement>; 25]> =
+        Box::new(std::array::from_fn(|i| FunctionInput::Witness(Witness(i as u32))));
+    let outputs: Box<[Witness; 25]> = Box::new(std::array::from_fn(|i| Witness((25 + i) as u32)));
+
+    let mut witness = BTreeMap::new();
+    for (i, lane) in input_lanes.iter().enumerate() {
+        witness.insert(Witness(i as u32), *lane);
+    }
+    let initial_witness = WitnessMap::from(witness);
+
+    let opcodes = [Opcode::BlackBoxFuncCall(BlackBoxFuncCall::Keccakf1600 { inputs, outputs })];
+    let mut acvm = ACVM::new(&solver, &opcodes, initial_witness, &[], &[]);
+    let status = acvm.solve();
+    // `finalize` panics unless the ACVM solved; only harvest outputs in that case.
+    let witness_map =
+        if status == ACVMStatus::Solved { acvm.finalize() } else { WitnessMap::new() };
+    (status, witness_map)
+}
+
+#[test]
+fn keccakf1600_accepts_max_u64_lane_and_computes_real_output() {
+    // Boundary: `u64::MAX` is the largest valid lane, so the range gate must let it through
+    // and produce exactly the reference `keccakf1600` output.
+    let mut input_state = [0u64; 25];
+    input_state[0] = u64::MAX;
+    let input_lanes = input_state.map(|lane| FieldElement::from(u128::from(lane)));
+
+    let (status, witness_map) = run_keccakf1600(input_lanes);
+    assert_eq!(status, ACVMStatus::Solved);
+
+    let expected = keccakf1600(input_state).unwrap();
+    for (i, expected_lane) in expected.iter().enumerate() {
+        let got = witness_map.get(&Witness((25 + i) as u32)).expect("output lane set");
+        assert_eq!(*got, FieldElement::from(u128::from(*expected_lane)), "lane {i} mismatch");
+    }
+}
+
+#[test]
+fn keccakf1600_rejects_out_of_range_lane() {
+    // A lane holding 2^64 does not fit in 64 bits: the solver must fail gracefully rather
+    // than panicking on the internal `try_to_u64` conversion.
+    let mut input_lanes = [FieldElement::zero(); 25];
+    input_lanes[0] = FieldElement::from(1u128 << 64);
+    let (status, _) = run_keccakf1600(input_lanes);
+    assert!(matches!(status, ACVMStatus::Failure(_)), "expected graceful failure, got {status:?}");
 }
 
 // NOTE: an "average" bigint is large, so consider increasing the number of proptest shrinking
@@ -1221,7 +1283,7 @@ proptest! {
 
 
     #[test]
-    fn sha256_compression_injective(inputs_distinct_inputs in any_distinct_inputs(None, 24, 24)) {
+    fn sha256_compression_injective(inputs_distinct_inputs in any_distinct_inputs(Some(32), 24, 24)) {
         let (inputs, distinct_inputs) = inputs_distinct_inputs;
         if inputs.len() == 24 && distinct_inputs.len() == 24 {
                         let (result, message) = prop_assert_injective(inputs, distinct_inputs, 8, None, sha256_compression_op);
@@ -1230,14 +1292,14 @@ proptest! {
     }
 
     #[test]
-    fn blake2s_injective(inputs_distinct_inputs in any_distinct_inputs(None, 0, 32)) {
+    fn blake2s_injective(inputs_distinct_inputs in any_distinct_inputs(Some(8), 0, 32)) {
         let (inputs, distinct_inputs) = inputs_distinct_inputs;
                 let (result, message) = prop_assert_injective(inputs, distinct_inputs, 32, None, blake2s_op);
         prop_assert!(result, "{}", message);
     }
 
     #[test]
-    fn blake3_injective(inputs_distinct_inputs in any_distinct_inputs(None, 0, 32)) {
+    fn blake3_injective(inputs_distinct_inputs in any_distinct_inputs(Some(8), 0, 32)) {
         let (inputs, distinct_inputs) = inputs_distinct_inputs;
                 let (result, message) = prop_assert_injective(inputs, distinct_inputs, 32, None, blake3_op);
         prop_assert!(result, "{}", message);

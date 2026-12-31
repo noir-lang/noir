@@ -1,4 +1,8 @@
-use std::{borrow::Cow, cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError},
+};
 
 use acvm::FieldElement;
 use itertools::Itertools;
@@ -97,7 +101,7 @@ pub enum Type {
     /// `impl Trait` when used in a type position.
     /// These are only matched based on the `TraitId`. The trait name parameter is only
     /// used for displaying error messages using the name of the trait.
-    TraitAsType(TraitId, Rc<String>, TraitGenerics),
+    TraitAsType(TraitId, Arc<String>, TraitGenerics),
 
     /// `NamedGenerics` are the 'T' or 'U' in a user-defined generic function
     /// like `fn foo<T, U>(...) {}`. Unlike `TypeVariables`, they cannot be bound over.
@@ -162,7 +166,7 @@ pub struct NamedGeneric {
     ///
     /// If this is an associated type, then it has the format `"<{object} as {trait}>::{name}"`
     /// to disambiguate from other generics in scope.
-    pub name: Rc<String>,
+    pub name: Arc<String>,
     /// Was this named generic implicitly added?
     ///
     /// We add implicit named generics for associated types which aren't specified in trait constraints.
@@ -182,15 +186,15 @@ impl NamedGeneric {
     pub fn new(
         type_var: TypeVariable,
         implicit: bool,
-        name: &Rc<String>,
+        name: &Arc<String>,
         as_trait: Option<(&str, &str)>,
         original_type_var_id: Option<TypeVariableId>,
     ) -> Self {
         let name = match as_trait {
             // TODO(#10858): The compiler rejects `trait Foo { fn foo_bar() -> <Self as Foo>::Bar; }` (unlike Rust),
             // so in order to be able to parse back expanded code, we have to format it as `Self::Bar`.
-            Some((object, _)) if object == SELF_TYPE_NAME => Rc::new(format!("{object}::{name}")),
-            Some((object, trait_name)) => Rc::new(format!("<{object} as {trait_name}>::{name}")),
+            Some((object, _)) if object == SELF_TYPE_NAME => Arc::new(format!("{object}::{name}")),
+            Some((object, trait_name)) => Arc::new(format!("<{object} as {trait_name}>::{name}")),
             None => name.clone(),
         };
         Self { type_var, name, implicit, original_type_var_id }
@@ -206,7 +210,53 @@ impl NamedGeneric {
     pub fn is_associated(&self) -> bool {
         self.name.contains("::")
     }
+
+    /// Whether this is the hidden generic desugared from an `impl Trait` parameter
+    /// (see `desugar_impl_trait_arg`), recognizable by its synthetic name: a user-written
+    /// generic name can never contain a space.
+    pub fn is_impl_trait_parameter(&self) -> bool {
+        self.name.starts_with(IMPL_TRAIT_PARAMETER_NAME_PREFIX)
+    }
 }
+
+/// Matches the [`Type`] variants whose nested types are all reached by [`Type::any_child`],
+/// [`Type::for_each_child`], [`Type::for_each_child_mut`] and [`Type::map_children`].
+///
+/// The variants not listed here hold something those helpers skip:
+/// - [`Type::TypeVariable`] and [`Type::NamedGeneric`]: the binding
+/// - [`Type::Alias`]: the aliased type (only the generic arguments are children)
+/// - [`Type::DataType`]: the fields and variants (only the generic arguments are children)
+/// - [`Type::Forall`]: the bound type variables (only the body is a child)
+///
+/// A recursive walker over `Type` should match those variants by name and use this macro for
+/// the rest instead of a `_` arm, so that the compiler asks it what to do with every skipped
+/// payload, including the payload of any variant added later.
+macro_rules! structural_type {
+    () => {
+        Type::FieldElement
+            | Type::Constant(..)
+            | Type::Integer(..)
+            | Type::Bool
+            | Type::Unit
+            | Type::Error
+            | Type::Quoted(_)
+            | Type::Array(..)
+            | Type::Vector(_)
+            | Type::String(_)
+            | Type::FmtString(..)
+            | Type::Tuple(_)
+            | Type::Function(..)
+            | Type::Reference(..)
+            | Type::CheckedCast { .. }
+            | Type::InfixExpr(..)
+            | Type::TraitAsType(..)
+    };
+}
+
+/// Prefix of the synthetic name minted for the hidden generic that an `impl Trait` parameter
+/// desugars to. Shared between the elaborator (which mints the name) and the HIR printer
+/// (which recognizes such generics via [`NamedGeneric::is_impl_trait_parameter`]).
+pub const IMPL_TRAIT_PARAMETER_NAME_PREFIX: &str = "impl ";
 
 /// A Kind is the type of a Type. These are used since only certain kinds of types are allowed in
 /// certain positions.
@@ -394,9 +444,10 @@ pub enum QuotedType {
     Location,
 }
 
-/// A list of (`TypeVariableId`, Kind)'s to bind to a type. Storing the
-/// `TypeVariable` in addition to the matching `TypeVariableId` allows
-/// the binding to later be undone if needed.
+/// A list of (`TypeVariableId`, Kind)'s to bind to a type. The `TypeVariable` is stored alongside
+/// its `TypeVariableId` so that type checking can commit the bindings to it
+/// ([`Type::apply_type_bindings`]); passes over an elaborated program apply them with
+/// [`Type::substitute`] instead.
 pub type TypeBindings = HashMap<TypeVariableId, (TypeVariable, Kind, Type)>;
 
 /// Resolve all indirections in a set of type bindings by calling
@@ -408,24 +459,52 @@ pub fn resolve_type_bindings(bindings: &mut TypeBindings) {
     }
 }
 
-/// Pretty print type bindings for debugging
-#[allow(unused)]
-pub fn type_bindings_to_string(bindings: &TypeBindings) -> String {
-    if bindings.is_empty() {
-        return "bindings: (none)".to_string();
+/// Adds `var := typ` to the bindings a unification has not committed yet.
+///
+/// Unification keeps these bindings idempotent: no replacement mentions a type variable that the
+/// bindings replace. A single [`Type::substitute`] then resolves a type all the way through them,
+/// which the self-binding and occurs checks in `try_bind_to` and `try_bind_to_polymorphic_int`
+/// rely on: a check against a partly resolved type can bind a variable to itself through a chain,
+/// or replace a binding and lose the equality it records. So `typ` must already be substituted
+/// against `bindings`, and each replacement that mentions `var` is substituted with `typ`.
+fn insert_pending_binding(bindings: &mut TypeBindings, var: &TypeVariable, kind: Kind, typ: Type) {
+    let id = var.id();
+    assert!(
+        !bindings.contains_key(&id),
+        "type variable {id:?} already has a pending binding; binding it again to {typ:?} would lose an equality",
+    );
+    assert!(!typ.occurs(id), "pending binding of {id:?} to {typ:?} is cyclic");
+    assert!(
+        bindings.keys().all(|key| !typ.occurs(*key)),
+        "pending binding of {id:?} to {typ:?} mentions a type variable with a pending binding",
+    );
+
+    let new_binding = TypeBindings::from_iter([(id, (var.clone(), kind, typ))]);
+    for (_, _, replacement) in bindings.values_mut() {
+        if replacement.occurs(id) {
+            *replacement = replacement.substitute(&new_binding);
+        }
     }
+    bindings.extend(new_binding);
+}
 
-    let mut ret = if bindings.len() == 1 {
-        "1 binding:".to_string()
-    } else {
-        format!("{} bindings:", bindings.len())
-    };
-
-    for (var, _, binding) in bindings.values() {
-        ret += &format!("\n    {var:?} := {binding:?}");
+/// Checks, in debug builds, that no replacement in `bindings` mentions a type variable that
+/// `bindings` replaces.
+///
+/// [`Type::substitute`] uses each replacement as it is, so it resolves a type all the way through
+/// `bindings` only when they are idempotent. Code that substitutes or commits bindings built by
+/// unification relies on that.
+pub(crate) fn debug_assert_bindings_idempotent(bindings: &TypeBindings) {
+    if cfg!(debug_assertions) {
+        for (id, (_, _, replacement)) in bindings {
+            for key in bindings.keys() {
+                assert!(
+                    !replacement.occurs(*key),
+                    "type bindings are not idempotent: the replacement {replacement:?} of {id:?} mentions {key:?}, which is also replaced",
+                );
+            }
+        }
     }
-
-    ret
 }
 
 /// Represents a struct or enum type in the type system. Each instance of this
@@ -465,7 +544,6 @@ enum TypeBody {
     EnumWithUnknownVariants,
     Struct(Vec<StructField>),
 
-    #[allow(unused)]
     Enum(Vec<EnumVariant>),
 }
 
@@ -507,7 +585,7 @@ pub type ResolvedGenerics = Vec<ResolvedGeneric>;
 /// its name, the type variable it binds, and where it was declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedGeneric {
-    pub name: Rc<String>,
+    pub name: Arc<String>,
     pub type_var: TypeVariable,
     pub location: Location,
 }
@@ -518,7 +596,7 @@ impl ResolvedGeneric {
         Type::NamedGeneric(NamedGeneric::new(self.type_var, false, &self.name, as_trait, None))
     }
 
-    pub fn kind(&self) -> Kind {
+    pub fn kind(&self) -> Cow<'_, Kind> {
         self.type_var.kind()
     }
 }
@@ -644,7 +722,10 @@ impl DataType {
             let generics = self.generics.iter().zip_eq(generic_args);
             let substitutions = generics
                 .map(|(old, new)| {
-                    (old.type_var.id(), (old.type_var.clone(), old.type_var.kind(), new.clone()))
+                    (
+                        old.type_var.id(),
+                        (old.type_var.clone(), old.type_var.kind().into_owned(), new.clone()),
+                    )
                 })
                 .collect();
 
@@ -687,21 +768,6 @@ impl DataType {
         }))
     }
 
-    /// Retrieve the given variant at the given variant index of this type.
-    /// Returns None if this is not an enum type or `variant_index` is out of bounds.
-    pub fn get_variant(
-        &self,
-        variant_index: usize,
-        generic_args: &[Type],
-    ) -> Option<(String, Vec<Type>)> {
-        let substitutions = self.get_fields_substitutions(generic_args);
-        let variant = self.variants_raw()?.get(variant_index)?;
-
-        let name = variant.name.to_string();
-        let args = vecmap(&variant.params, |param| param.substitute(&substitutions));
-        Some((name, args))
-    }
-
     fn get_fields_substitutions(
         &self,
         generic_args: &[Type],
@@ -716,7 +782,10 @@ impl DataType {
             .iter()
             .zip_eq(generic_args)
             .map(|(old, new)| {
-                (old.type_var.id(), (old.type_var.clone(), old.type_var.kind(), new.clone()))
+                (
+                    old.type_var.id(),
+                    (old.type_var.clone(), old.type_var.kind().into_owned(), new.clone()),
+                )
             })
             .collect()
     }
@@ -771,7 +840,9 @@ impl DataType {
     /// Instantiate this struct type, returning a Vec of the new generic args (in
     /// the same order as self.generics)
     pub fn instantiate(&self, interner: &mut NodeInterner) -> Vec<Type> {
-        vecmap(&self.generics, |generic| interner.next_type_variable_with_kind(generic.kind()))
+        vecmap(&self.generics, |generic| {
+            interner.next_type_variable_with_kind(generic.kind().into_owned())
+        })
     }
 
     /// Returns the function type of the variant at the given index of this enum.
@@ -903,7 +974,10 @@ impl TypeAlias {
             .iter()
             .zip_eq(generic_args)
             .map(|(old, new)| {
-                (old.type_var.id(), (old.type_var.clone(), old.type_var.kind(), new.clone()))
+                (
+                    old.type_var.id(),
+                    (old.type_var.clone(), old.type_var.kind().into_owned(), new.clone()),
+                )
             })
             .collect();
 
@@ -924,21 +998,42 @@ pub struct TraitAssociatedType {
 }
 
 /// A shared, mutable reference to some T.
-/// Wrapper is required for Hash impl of `RefCell`.
-#[derive(Debug, Eq, PartialOrd, Ord)]
-pub struct Shared<T>(Rc<RefCell<T>>);
+///
+/// Borrowing follows `RefCell`'s rules: any number of shared borrows or one mutable borrow at a
+/// time. Borrows never wait: a conflicting borrow panics, so a borrow bug shows up as a panic with
+/// a backtrace and a re-entrant read can never deadlock behind a queued writer. The value sits
+/// behind an `RwLock` so that `Shared<T>` is `Send + Sync` whenever `T` is.
+pub struct Shared<T>(Arc<RwLock<T>>);
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Shared").field(&*self.borrow()).finish()
+    }
+}
 
 impl<T: std::hash::Hash> std::hash::Hash for Shared<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.borrow().hash(state);
+        self.borrow().hash(state);
     }
 }
 
 impl<T: PartialEq> PartialEq for Shared<T> {
     fn eq(&self, other: &Self) -> bool {
-        let ref1 = self.0.borrow();
-        let ref2 = other.0.borrow();
-        *ref1 == *ref2
+        *self.borrow() == *other.borrow()
+    }
+}
+
+impl<T: Eq> Eq for Shared<T> {}
+
+impl<T: PartialOrd> PartialOrd for Shared<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.borrow().partial_cmp(&*other.borrow())
+    }
+}
+
+impl<T: Ord> Ord for Shared<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.borrow().cmp(&*other.borrow())
     }
 }
 
@@ -956,24 +1051,37 @@ impl<T> From<T> for Shared<T> {
 
 impl<T> Shared<T> {
     pub fn new(thing: T) -> Shared<T> {
-        Shared(Rc::new(RefCell::new(thing)))
+        Shared(Arc::new(RwLock::new(thing)))
     }
 
-    pub fn borrow(&self) -> std::cell::Ref<T> {
-        self.0.borrow()
+    /// Borrow the value. Panics if it is currently mutably borrowed.
+    #[track_caller]
+    pub fn borrow(&self) -> RwLockReadGuard<'_, T> {
+        match self.0.try_read() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => panic!("Shared value already mutably borrowed"),
+        }
     }
 
-    pub fn borrow_mut(&self) -> std::cell::RefMut<T> {
-        self.0.borrow_mut()
+    /// Mutably borrow the value. Panics if it is currently borrowed.
+    #[track_caller]
+    pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, T> {
+        match self.0.try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => panic!("Shared value already borrowed"),
+        }
     }
 
-    pub fn unwrap_or_clone(self) -> T
+    /// Takes the value, cloning it only if other handles to it remain.
+    pub(crate) fn unwrap_or_clone(self) -> T
     where
         T: Clone,
     {
-        match Rc::try_unwrap(self.0) {
-            Ok(elem) => elem.into_inner(),
-            Err(rc) => rc.as_ref().clone().into_inner(),
+        match Arc::try_unwrap(self.0) {
+            Ok(lock) => lock.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Err(arc) => Shared(arc).borrow().clone(),
         }
     }
 }
@@ -1002,14 +1110,78 @@ impl BinaryTypeOperator {
     }
 }
 
-/// A `TypeVariable` is a mutable reference that is either
-/// bound to some type, or unbound with a given `TypeVariableId`.
+/// A `TypeVariable` is a handle on a binding shared by every clone of it: either bound to some
+/// type, or unbound with a given `TypeVariableId`.
+///
+/// A binding is written at most once. Type checking binds a variable when it solves it, and every
+/// `Type` holding a clone of the variable sees that binding from then on; nothing unbinds or
+/// rebinds it afterwards.
 #[derive(PartialEq, Eq, Clone, Hash, PartialOrd, Ord)]
-pub struct TypeVariable(TypeVariableId, Shared<TypeBinding>);
+pub struct TypeVariable(TypeVariableId, Arc<BindingCell>);
+
+/// The binding behind a [`TypeVariable`]: `unbound` until the single write that sets `bound`.
+///
+/// Compares, orders and hashes by the binding it currently holds, as a `TypeVariable` does.
+struct BindingCell {
+    unbound: TypeBinding,
+    bound: OnceLock<TypeBinding>,
+}
+
+impl BindingCell {
+    fn new(unbound: TypeBinding, bound: OnceLock<TypeBinding>) -> Arc<Self> {
+        Arc::new(BindingCell { unbound, bound })
+    }
+
+    fn get(&self) -> &TypeBinding {
+        self.bound.get().unwrap_or(&self.unbound)
+    }
+
+    /// Bind the cell to `typ`. Panics if it is already bound.
+    fn set(&self, typ: Type) {
+        if self.bound.set(TypeBinding::Bound(typ)).is_err() {
+            unreachable!("type variable bound twice");
+        }
+    }
+}
+
+impl PartialEq for BindingCell {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for BindingCell {}
+
+impl PartialOrd for BindingCell {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BindingCell {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.get().cmp(other.get())
+    }
+}
+
+impl std::hash::Hash for BindingCell {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.get().hash(state);
+    }
+}
 
 impl TypeVariable {
     pub fn unbound(id: TypeVariableId, type_var_kind: Kind) -> Self {
-        TypeVariable(id, Shared::new(TypeBinding::Unbound(id, type_var_kind)))
+        TypeVariable(id, BindingCell::new(TypeBinding::Unbound(id, type_var_kind), OnceLock::new()))
+    }
+
+    /// A type variable that is bound to `typ` from the start.
+    ///
+    /// Its kind is `typ`'s kind, as for any bound type variable.
+    pub fn bound(id: TypeVariableId, typ: Type) -> Self {
+        assert!(!typ.occurs(id), "type variable {} occurs within {typ:?}", id.0);
+        let unbound = TypeBinding::Unbound(id, typ.kind().into_owned());
+        TypeVariable(id, BindingCell::new(unbound, OnceLock::from(TypeBinding::Bound(typ))))
     }
 
     pub fn id(&self) -> TypeVariableId {
@@ -1021,8 +1193,13 @@ impl TypeVariable {
     /// Panics if this `TypeVariable` is already Bound.
     /// Also Panics if the ID of this `TypeVariable` occurs within the given
     /// binding, as that would cause an infinitely recursive type.
-    pub fn bind(&self, typ: Type) {
-        let id = match &*self.1.borrow() {
+    ///
+    /// This is type checking's binding: it commits, and it refuses to overwrite a binding that is
+    /// already there, so each type variable is written at most once. A pass over an
+    /// already-elaborated program does not write type variables at all; it applies its own
+    /// substitution with [`Type::substitute`].
+    pub(crate) fn bind(&self, typ: Type) {
+        let id = match self.1.get() {
             TypeBinding::Bound(binding) => {
                 unreachable!("TypeVariable::bind, cannot bind bound var {} to {}", binding, typ)
             }
@@ -1030,10 +1207,10 @@ impl TypeVariable {
         };
 
         assert!(!typ.occurs(id), "{self:?} occurs within {typ:?}");
-        *self.1.borrow_mut() = TypeBinding::Bound(typ);
+        self.1.set(typ);
     }
 
-    pub fn try_bind(
+    pub(crate) fn try_bind(
         &self,
         binding: Type,
         kind: &Kind,
@@ -1042,12 +1219,12 @@ impl TypeVariable {
         if !binding.kind().unifies(kind) {
             return Err(TypeCheckError::TypeKindMismatch {
                 expected_kind: kind.clone(),
-                expr_kind: binding.kind(),
+                expr_kind: binding.kind().into_owned(),
                 expr_location: location,
             });
         }
 
-        let id = match &*self.1.borrow() {
+        let id = match self.1.get() {
             TypeBinding::Bound(binding) => {
                 unreachable!("Expected unbound, found bound to {binding}")
             }
@@ -1057,50 +1234,34 @@ impl TypeVariable {
         if binding.occurs(id) {
             Err(TypeCheckError::CyclicType { location, typ: binding })
         } else {
-            *self.1.borrow_mut() = TypeBinding::Bound(binding);
+            self.1.set(binding);
             Ok(())
         }
     }
 
-    /// Borrows this `TypeVariable` to (e.g.) manually match on the inner `TypeBinding`.
-    pub fn borrow(&self) -> std::cell::Ref<TypeBinding> {
-        self.1.borrow()
+    /// The binding this `TypeVariable` currently holds, to (e.g.) manually match on.
+    pub fn binding(&self) -> &TypeBinding {
+        self.1.get()
     }
 
-    /// Unbind this type variable, setting it to Unbound(id).
-    ///
-    /// This is generally a logic error to use outside of monomorphization.
-    pub fn unbind(&self, id: TypeVariableId, type_var_kind: Kind) {
-        *self.1.borrow_mut() = TypeBinding::Unbound(id, type_var_kind);
-    }
-
-    /// Forcibly bind a type variable to a new type - even if the type
-    /// variable is already bound to a different type. This generally
-    /// a logic error to use outside of monomorphization.
-    ///
-    /// Asserts that the given type is compatible with the given Kind
-    pub fn force_bind(&self, typ: Type) {
-        if !typ.occurs(self.id()) {
-            *self.1.borrow_mut() = TypeBinding::Bound(typ);
-        }
-    }
-
-    pub fn kind(&self) -> Kind {
-        match &*self.borrow() {
+    /// This variable's kind: the kind it was created with while unbound, and its binding's kind
+    /// once bound. Borrowed wherever the kind is stored rather than computed.
+    pub fn kind(&self) -> Cow<'_, Kind> {
+        match self.binding() {
             TypeBinding::Bound(binding) => binding.kind(),
-            TypeBinding::Unbound(_, type_var_kind) => type_var_kind.clone(),
+            TypeBinding::Unbound(_, type_var_kind) => Cow::Borrowed(type_var_kind),
         }
     }
 
     /// Check that if bound, it's an integer
     /// and if unbound, that it's a `Kind::Integer`
     pub fn is_integer(&self) -> bool {
-        match &*self.borrow() {
+        match self.binding() {
             TypeBinding::Bound(binding) => {
-                matches!(binding.follow_bindings(), Type::Integer(..))
+                matches!(binding.follow_bindings_shallow().as_ref(), Type::Integer(..))
             }
             TypeBinding::Unbound(_, type_var_kind) => {
-                matches!(type_var_kind.follow_bindings(), Kind::Integer)
+                matches!(type_var_kind, Kind::Integer)
             }
         }
     }
@@ -1108,21 +1269,27 @@ impl TypeVariable {
     /// Check that if bound, it's an integer or field
     /// and if unbound, that it's a `Kind::IntegerOrField`
     pub fn is_integer_or_field(&self) -> bool {
-        match &*self.borrow() {
+        match self.binding() {
             TypeBinding::Bound(binding) => {
-                matches!(binding.follow_bindings(), Type::Integer(..) | Type::FieldElement)
+                matches!(
+                    binding.follow_bindings_shallow().as_ref(),
+                    Type::Integer(..) | Type::FieldElement
+                )
             }
             TypeBinding::Unbound(_, type_var_kind) => {
-                matches!(type_var_kind.follow_bindings(), Kind::IntegerOrField)
+                matches!(type_var_kind, Kind::IntegerOrField)
             }
         }
     }
 
     /// Check that if bound, it's a signed integer
     pub fn is_signed(&self) -> bool {
-        match &*self.borrow() {
+        match self.binding() {
             TypeBinding::Bound(binding) => {
-                matches!(binding.follow_bindings(), Type::Integer(Signedness::Signed, _))
+                matches!(
+                    binding.follow_bindings_shallow().as_ref(),
+                    Type::Integer(Signedness::Signed, _)
+                )
             }
             TypeBinding::Unbound(..) => false,
         }
@@ -1130,9 +1297,12 @@ impl TypeVariable {
 
     /// Check that if bound, it's an unsigned integer
     pub fn is_unsigned(&self) -> bool {
-        match &*self.borrow() {
+        match self.binding() {
             TypeBinding::Bound(binding) => {
-                matches!(binding.follow_bindings(), Type::Integer(Signedness::Unsigned, _))
+                matches!(
+                    binding.follow_bindings_shallow().as_ref(),
+                    Type::Integer(Signedness::Unsigned, _)
+                )
             }
             TypeBinding::Unbound(..) => false,
         }
@@ -1145,7 +1315,7 @@ impl TypeVariable {
     /// to disambiguate from other generics in scope.
     pub(crate) fn into_named_generic(
         self,
-        name: &Rc<String>,
+        name: &Arc<String>,
         as_trait: Option<(&str, &str)>,
     ) -> Type {
         Type::NamedGeneric(NamedGeneric::new(self, false, name, as_trait, None))
@@ -1158,7 +1328,7 @@ impl TypeVariable {
     /// to disambiguate from other generics in scope.
     pub(crate) fn into_implicit_named_generic(
         self,
-        name: &Rc<String>,
+        name: &Arc<String>,
         as_trait: Option<(&str, &str)>,
         original_type_var_id: TypeVariableId,
     ) -> Type {
@@ -1173,15 +1343,14 @@ impl TypeVariable {
 
     /// See [`Type::has_cyclic_alias`] for more detail
     pub(crate) fn has_cyclic_alias(&self, type_recursion_context: TypeRecursionContext) -> bool {
-        match &*self.borrow() {
+        match self.binding() {
             TypeBinding::Bound(typ) => typ.has_cyclic_alias_helper(type_recursion_context),
             TypeBinding::Unbound(_, _) => false,
         }
     }
 }
 
-/// `TypeBindings` are the mutable insides of a `TypeVariable`.
-/// They are either bound to some type, or are unbound.
+/// The binding a `TypeVariable` holds: either bound to some type, or unbound.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TypeBinding {
     Bound(Type),
@@ -1214,20 +1383,17 @@ impl std::fmt::Display for Type {
                 Signedness::Signed => write!(f, "i{num_bits}"),
                 Signedness::Unsigned => write!(f, "u{num_bits}"),
             },
-            Type::TypeVariable(var) => {
-                let binding = &var.1;
-                match &*binding.borrow() {
-                    TypeBinding::Unbound(_, type_var_kind) => match type_var_kind {
-                        Kind::Any | Kind::Normal => write!(f, "{}", var.borrow()),
-                        Kind::Integer => write!(f, "{}", Type::default_int_type()),
-                        Kind::IntegerOrField => write!(f, "Field"),
-                        Kind::Numeric(_typ) => write!(f, "_"),
-                    },
-                    TypeBinding::Bound(binding) => {
-                        write!(f, "{binding}")
-                    }
+            Type::TypeVariable(var) => match var.binding() {
+                TypeBinding::Unbound(_, type_var_kind) => match type_var_kind {
+                    Kind::Any | Kind::Normal => write!(f, "{}", var.binding()),
+                    Kind::Integer => write!(f, "{}", Type::default_int_type()),
+                    Kind::IntegerOrField => write!(f, "Field"),
+                    Kind::Numeric(_typ) => write!(f, "_"),
+                },
+                TypeBinding::Bound(binding) => {
+                    write!(f, "{binding}")
                 }
-            }
+            },
             Type::DataType(s, args) => {
                 let args = vecmap(args, |arg| arg.to_string());
                 if args.is_empty() {
@@ -1262,7 +1428,7 @@ impl std::fmt::Display for Type {
             }
             Type::Unit => write!(f, "()"),
             Type::Error => write!(f, "error"),
-            Type::NamedGeneric(NamedGeneric { type_var, name, .. }) => match &*type_var.borrow() {
+            Type::NamedGeneric(NamedGeneric { type_var, name, .. }) => match type_var.binding() {
                 TypeBinding::Bound(type_var)
                     if !type_var.follow_bindings_shallow().is_bindable() =>
                 {
@@ -1413,7 +1579,7 @@ impl Type {
     /// they shouldn't be bound over until monomorphization.
     pub fn is_bindable(&self) -> bool {
         match self {
-            Type::TypeVariable(binding) => match &*binding.borrow() {
+            Type::TypeVariable(binding) => match binding.binding() {
                 TypeBinding::Bound(binding) => binding.is_bindable(),
                 TypeBinding::Unbound(_, _) => true,
             },
@@ -1459,7 +1625,7 @@ impl Type {
             FieldElement => true,
             Integer(..) => true,
             Bool => true,
-            TypeVariable(var) => match &*var.borrow() {
+            TypeVariable(var) => match var.binding() {
                 TypeBinding::Bound(typ) => typ.is_numeric_value(),
                 TypeBinding::Unbound(_, type_var_kind) => {
                     matches!(type_var_kind, K::Integer | K::IntegerOrField)
@@ -1528,7 +1694,7 @@ impl Type {
             Type::FieldElement | Type::Integer(_, _) | Type::Bool | Type::String(_) => true,
 
             Type::Array(item, _) => item.is_message_compatible(is_monomorphized),
-            Type::TypeVariable(binding) => match &*binding.borrow() {
+            Type::TypeVariable(binding) => match binding.binding() {
                 TypeBinding::Bound(typ) => typ.is_message_compatible(is_monomorphized),
                 TypeBinding::Unbound(_, kind) => {
                     !is_monomorphized || matches!(kind, Kind::Integer | Kind::IntegerOrField)
@@ -1595,17 +1761,21 @@ impl Type {
         }
     }
 
-    pub fn kind(&self) -> Kind {
+    /// This type's kind. Borrowed when it comes from a type variable's stored kind, which is the
+    /// case that would otherwise copy a numeric kind's `Box<Type>`.
+    pub fn kind(&self) -> Cow<'_, Kind> {
         match self {
             Type::CheckedCast { to, .. } => to.kind(),
             Type::NamedGeneric(NamedGeneric { type_var, .. }) => type_var.kind(),
-            Type::Constant(int) => Kind::Numeric(Box::new(int.get_type())),
-            Type::TypeVariable(var) => match &*var.borrow() {
+            Type::Constant(int) => Cow::Owned(Kind::Numeric(Box::new(int.get_type()))),
+            Type::TypeVariable(var) => match var.binding() {
                 TypeBinding::Bound(typ) => typ.kind(),
-                TypeBinding::Unbound(_, type_var_kind) => type_var_kind.clone(),
+                TypeBinding::Unbound(_, type_var_kind) => Cow::Borrowed(type_var_kind),
             },
-            Type::InfixExpr(lhs, _op, rhs, _) => lhs.infix_kind(rhs),
-            Type::Alias(def, generics) => def.borrow().get_type(generics).kind(),
+            Type::InfixExpr(lhs, _op, rhs, _) => Cow::Owned(lhs.infix_kind(rhs)),
+            Type::Alias(def, generics) => {
+                Cow::Owned(def.borrow().get_type(generics).kind().into_owned())
+            }
             // This is a concrete FieldElement, not an IntegerOrField
             Type::FieldElement
             | Type::Integer(..)
@@ -1621,8 +1791,8 @@ impl Type {
             | Type::Function(..)
             | Type::Reference(..)
             | Type::Forall(..)
-            | Type::Quoted(..) => Kind::Normal,
-            Type::Error => Kind::Any,
+            | Type::Quoted(..) => Cow::Owned(Kind::Normal),
+            Type::Error => Cow::Owned(Kind::Any),
         }
     }
 
@@ -1637,10 +1807,6 @@ impl Type {
             Type::NamedGeneric(NamedGeneric { type_var, .. }) | Type::TypeVariable(type_var) => {
                 type_var.has_cyclic_alias(type_recursion_context.recur())
             }
-            Type::InfixExpr(lhs, _op, rhs, _) => {
-                lhs.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-                    || rhs.has_cyclic_alias_helper(type_recursion_context.recur())
-            }
             Type::Alias(def, generics) => {
                 let alias_id = def.borrow().id;
                 if type_recursion_context.insert_alias(alias_id, generics.clone()) {
@@ -1651,19 +1817,6 @@ impl Type {
                     true
                 }
             }
-            Type::TraitAsType(_id, _name, generics) => {
-                generics.ordered.iter().any(|generic| {
-                    generic.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-                }) || generics.named.iter().any(|generic| {
-                    generic.typ.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-                })
-            }
-            Type::String(len) => len.has_cyclic_alias_helper(type_recursion_context.recur()),
-            Type::Array(typ, len) => {
-                len.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-                    || typ.has_cyclic_alias_helper(type_recursion_context.recur())
-            }
-            Type::Vector(typ) => typ.has_cyclic_alias_helper(type_recursion_context.recur()),
             Type::DataType(s, args) => {
                 let data_type = s.borrow();
                 if type_recursion_context.insert_data_type(data_type.id, args.clone()) {
@@ -1683,39 +1836,15 @@ impl Type {
                     false
                 }
             }
-            Type::Tuple(elements) => elements.iter().any(|element| {
-                element.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-            }),
-            Type::FmtString(len, elements) => {
-                len.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-                    || (*elements).has_cyclic_alias_helper(type_recursion_context.recur())
-            }
-            Type::CheckedCast { to, from } => {
-                to.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-                    || from.has_cyclic_alias_helper(type_recursion_context.recur())
-            }
             Type::Forall(typevars, typ) => {
                 typevars
                     .iter()
                     .any(|typevar| typevar.has_cyclic_alias(type_recursion_context.clone().recur()))
                     || typ.has_cyclic_alias_helper(type_recursion_context.recur())
             }
-            Type::Function(args, ret, env, _unconstrained) => {
-                args.iter()
-                    .any(|arg| arg.has_cyclic_alias_helper(type_recursion_context.clone().recur()))
-                    || ret.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-                    || env.has_cyclic_alias_helper(type_recursion_context.recur())
-            }
-            Type::Reference(element, _mutable) => {
-                element.has_cyclic_alias_helper(type_recursion_context.recur())
-            }
-            Type::FieldElement
-            | Type::Integer(_, _)
-            | Type::Bool
-            | Type::Unit
-            | Type::Error
-            | Type::Constant(_)
-            | Type::Quoted(_) => false,
+            structural_type!() => self.any_child(|child| {
+                child.has_cyclic_alias_helper(type_recursion_context.clone().recur())
+            }),
         }
     }
 
@@ -1723,7 +1852,11 @@ impl Type {
     fn infix_kind(&self, other: &Self) -> Kind {
         let self_kind = self.kind();
         let other_kind = other.kind();
-        if self_kind.unifies(&other_kind) { self_kind } else { Kind::numeric(Type::Error) }
+        if self_kind.unifies(&other_kind) {
+            self_kind.into_owned()
+        } else {
+            Kind::numeric(Type::Error)
+        }
     }
 
     /// Creates an `InfixExpr`.
@@ -1757,14 +1890,24 @@ impl Type {
         // `y` is `rhs` here) then we can simplify this to just `b` because there wasn't an actual
         // division in the original expression, so multiplying it back is just going back to the
         // original `y`
+        //
+        // `N op (M op' N)` cancels to `M` only for the pairs `(+, -)` and `(*, /)`, which is why
+        // this matches on the operator pair instead of testing `op.approx_inverse()`: that test
+        // is symmetric and would also admit the mirrored directions, where the identity is a
+        // different one — `N - (M + N)` is `-M`, and `N / (M * N)` is `1 / M`.
         if let Type::InfixExpr(rhs_lhs, rhs_op, rhs_rhs, true) = &*rhs
-            && op.approx_inverse() == Some(*rhs_op)
+            && matches!(
+                (op, *rhs_op),
+                (BinaryTypeOperator::Addition, BinaryTypeOperator::Subtraction)
+                    | (BinaryTypeOperator::Multiplication, BinaryTypeOperator::Division)
+            )
             && lhs == *rhs_rhs
         {
             return *rhs_lhs.clone();
         }
 
-        // Same thing but on the other side.
+        // Same thing but on the other side. Here every pair `op.approx_inverse()` admits does
+        // cancel: `(M - N) + N`, `(M + N) - N`, `(M / N) * N` and `(M * N) / N` are all `M`.
         if let Type::InfixExpr(lhs_lhs, lhs_op, lhs_rhs, true) = &*lhs
             && op.approx_inverse() == Some(*lhs_op)
             && rhs == *lhs_rhs
@@ -1827,7 +1970,7 @@ impl Type {
             }
             Type::TypeVariable(type_variable)
             | Type::NamedGeneric(NamedGeneric { type_var: type_variable, .. }) => {
-                match &*type_variable.borrow() {
+                match type_variable.binding() {
                     TypeBinding::Bound(binding) => {
                         binding.is_nested_vector_helper(type_recursion_context.recur())
                     }
@@ -1859,88 +2002,7 @@ impl Type {
 
     /// Check whether this type is itself a vector, or a struct/enum/tuple/array which contains a vector.
     pub(crate) fn contains_vector(&self) -> bool {
-        self.contains_vector_helper(TypeRecursionContext::default())
-    }
-
-    fn contains_vector_helper(&self, mut type_recursion_context: TypeRecursionContext) -> bool {
-        match self {
-            Type::Vector(_) => true,
-            Type::Array(elem, _) => {
-                elem.as_ref().contains_vector_helper(type_recursion_context.recur())
-            }
-            Type::Alias(alias, generics) => {
-                if type_recursion_context.insert_alias(alias.borrow().id, generics.clone()) {
-                    alias
-                        .borrow()
-                        .get_type(generics)
-                        .contains_vector_helper(type_recursion_context.recur())
-                } else {
-                    false
-                }
-            }
-            Type::DataType(typ, generics) => {
-                let typ = typ.borrow();
-                if type_recursion_context.insert_data_type(typ.id, generics.clone()) {
-                    if let Some(fields) = typ.get_fields(generics) {
-                        if fields.iter().any(|(_, field, _)| {
-                            field.contains_vector_helper(type_recursion_context.clone().recur())
-                        }) {
-                            return true;
-                        }
-                    } else if let Some(variants) = typ.get_variants(generics)
-                        && variants.iter().flat_map(|(_, args)| args).any(|typ| {
-                            typ.contains_vector_helper(type_recursion_context.clone().recur())
-                        })
-                    {
-                        return true;
-                    }
-                }
-                false
-            }
-            Type::Tuple(types) => {
-                for typ in types {
-                    if typ.contains_vector_helper(type_recursion_context.clone().recur()) {
-                        return true;
-                    }
-                }
-                false
-            }
-            Type::FmtString(_size, elem) => {
-                elem.contains_vector_helper(type_recursion_context.recur())
-            }
-            Type::TypeVariable(type_variable)
-            | Type::NamedGeneric(NamedGeneric { type_var: type_variable, .. }) => {
-                match &*type_variable.borrow() {
-                    TypeBinding::Bound(binding) => {
-                        binding.contains_vector_helper(type_recursion_context.recur())
-                    }
-                    TypeBinding::Unbound(_, _) => false,
-                }
-            }
-            Type::CheckedCast { from, to } => {
-                from.contains_vector_helper(type_recursion_context.clone().recur())
-                    || to.contains_vector_helper(type_recursion_context.recur())
-            }
-            Type::Reference(element, _) => {
-                element.contains_vector_helper(type_recursion_context.recur())
-            }
-            Type::Forall(_, typ) => typ.contains_vector_helper(type_recursion_context.recur()),
-            Type::Function(_arg, _ret, env, _unconstrained) => {
-                // The only part of a function type that actually holds types is the `env` portion as that's
-                // carried with the function. Arguments are passed in and the return type is returned.
-                env.contains_vector_helper(type_recursion_context.recur())
-            }
-            Type::FieldElement
-            | Type::Integer(..)
-            | Type::Bool
-            | Type::String(..)
-            | Type::Unit
-            | Type::TraitAsType(..)
-            | Type::Constant(..)
-            | Type::Quoted(..)
-            | Type::InfixExpr(..)
-            | Type::Error => false,
-        }
+        self.contains_matching(|typ| matches!(typ, Type::Vector(_)))
     }
 
     /// Check whether this type is a vector that contains a nested array-like type in its element type:
@@ -2016,7 +2078,7 @@ impl Type {
             }
             Type::TypeVariable(type_variable)
             | Type::NamedGeneric(NamedGeneric { type_var: type_variable, .. }) => {
-                match &*type_variable.borrow() {
+                match type_variable.binding() {
                     TypeBinding::Bound(binding) => binding
                         .contains_vector_with_nested_array_helper(
                             in_vector,
@@ -2057,267 +2119,24 @@ impl Type {
     }
 
     pub(crate) fn contains_reference(&self) -> bool {
-        self.contains_reference_helper(TypeRecursionContext::default(), false)
+        self.contains_matching(|typ| matches!(typ, Type::Reference(..)))
     }
 
     /// Returns true if this type contains a mutable reference anywhere in its structure.
     /// Immutable references are not counted.
     pub(crate) fn contains_mutable_reference(&self) -> bool {
-        self.contains_reference_helper(TypeRecursionContext::default(), true)
-    }
-
-    fn contains_reference_helper(
-        &self,
-        mut type_recursion_context: TypeRecursionContext,
-        mutable_only: bool,
-    ) -> bool {
-        match self {
-            Type::Unit
-            | Type::Bool
-            | Type::String(..)
-            | Type::Integer(..)
-            | Type::FieldElement
-            | Type::Quoted(..)
-            | Type::Constant(..)
-            | Type::TraitAsType(..)
-            | Type::Forall(..)
-            | Type::Error => false,
-            Type::Array(typ, length) => {
-                length
-                    .contains_reference_helper(type_recursion_context.clone().recur(), mutable_only)
-                    || typ.contains_reference_helper(type_recursion_context.recur(), mutable_only)
-            }
-            Type::Vector(typ) => {
-                typ.contains_reference_helper(type_recursion_context.recur(), mutable_only)
-            }
-            Type::FmtString(length, typ) => {
-                length
-                    .contains_reference_helper(type_recursion_context.clone().recur(), mutable_only)
-                    || typ.contains_reference_helper(type_recursion_context.recur(), mutable_only)
-            }
-            Type::Tuple(types) => types.iter().any(|typ| {
-                typ.contains_reference_helper(type_recursion_context.clone().recur(), mutable_only)
-            }),
-            Type::DataType(typ, generics) => {
-                let typ = typ.borrow();
-                if type_recursion_context.insert_data_type(typ.id, generics.clone()) {
-                    if let Some(fields) = typ.get_fields(generics) {
-                        if fields.iter().any(|(_, field, _)| {
-                            field.contains_reference_helper(
-                                type_recursion_context.clone().recur(),
-                                mutable_only,
-                            )
-                        }) {
-                            return true;
-                        }
-                    } else if let Some(variants) = typ.get_variants(generics)
-                        && variants.iter().flat_map(|(_, args)| args).any(|typ| {
-                            typ.contains_reference_helper(
-                                type_recursion_context.clone().recur(),
-                                mutable_only,
-                            )
-                        })
-                    {
-                        return true;
-                    }
-                }
-                false
-            }
-            Type::Alias(alias, generics) => {
-                if type_recursion_context.insert_alias(alias.borrow().id, generics.clone()) {
-                    alias
-                        .borrow()
-                        .get_type(generics)
-                        .contains_reference_helper(type_recursion_context.recur(), mutable_only)
-                } else {
-                    false
-                }
-            }
-            Type::TypeVariable(type_variable)
-            | Type::NamedGeneric(NamedGeneric { type_var: type_variable, .. }) => {
-                match &*type_variable.borrow() {
-                    TypeBinding::Bound(binding) => binding
-                        .contains_reference_helper(type_recursion_context.recur(), mutable_only),
-                    TypeBinding::Unbound(_, _) => false,
-                }
-            }
-            Type::CheckedCast { from: _, to } => {
-                to.contains_reference_helper(type_recursion_context.recur(), mutable_only)
-            }
-            Type::InfixExpr(lhs, _op, rhs, _) => {
-                lhs.contains_reference_helper(type_recursion_context.clone().recur(), mutable_only)
-                    || rhs.contains_reference_helper(type_recursion_context.recur(), mutable_only)
-            }
-            Type::Function(_args, _ret, env, _unconstrained) => {
-                // The only part of a function type that actually holds types is the `env` portion as that's
-                // carried with the function. Arguments are passed in and the return type is returned.
-                env.contains_reference_helper(type_recursion_context.recur(), mutable_only)
-            }
-            Type::Reference(inner, mutable) => {
-                if !mutable_only || *mutable {
-                    true
-                } else {
-                    // An immutable reference: when mutable_only is set, check if the inner type
-                    // contains a mutable reference (e.g. `&&mut Field` should still trigger).
-                    inner.contains_reference_helper(type_recursion_context.recur(), mutable_only)
-                }
-            }
-        }
+        self.contains_matching(|typ| matches!(typ, Type::Reference(_, true)))
     }
 
     pub(crate) fn contains_function(&self) -> bool {
-        self.contains_function_helper(TypeRecursionContext::default())
-    }
-
-    fn contains_function_helper(&self, mut type_recursion_context: TypeRecursionContext) -> bool {
-        match self {
-            Type::FieldElement
-            | Type::Integer(_, _)
-            | Type::Bool
-            | Type::String(_)
-            | Type::Unit
-            | Type::Quoted(_)
-            | Type::TraitAsType(..)
-            | Type::Forall(..)
-            | Type::Constant(..)
-            | Type::Error => false,
-
-            Type::Function(..) => true,
-
-            Type::Reference(typ, _) => typ.contains_function_helper(type_recursion_context.recur()),
-            Type::Array(typ, length) => {
-                length.contains_function_helper(type_recursion_context.clone().recur())
-                    || typ.contains_function_helper(type_recursion_context.recur())
-            }
-            Type::Vector(typ) => typ.contains_function_helper(type_recursion_context.recur()),
-            Type::FmtString(length, typ) => {
-                length.contains_function_helper(type_recursion_context.clone().recur())
-                    || typ.contains_function_helper(type_recursion_context.recur())
-            }
-            Type::Tuple(types) => types
-                .iter()
-                .any(|typ| typ.contains_function_helper(type_recursion_context.clone().recur())),
-            Type::DataType(typ, generics) => {
-                let typ = typ.borrow();
-                if type_recursion_context.insert_data_type(typ.id, generics.clone()) {
-                    if let Some(fields) = typ.get_fields(generics) {
-                        if fields.iter().any(|(_, field, _)| {
-                            field.contains_function_helper(type_recursion_context.clone().recur())
-                        }) {
-                            return true;
-                        }
-                    } else if let Some(variants) = typ.get_variants(generics)
-                        && variants.iter().flat_map(|(_, args)| args).any(|typ| {
-                            typ.contains_function_helper(type_recursion_context.clone().recur())
-                        })
-                    {
-                        return true;
-                    }
-                }
-                false
-            }
-            Type::Alias(alias, generics) => {
-                if type_recursion_context.insert_alias(alias.borrow().id, generics.clone()) {
-                    alias
-                        .borrow()
-                        .get_type(generics)
-                        .contains_function_helper(type_recursion_context.recur())
-                } else {
-                    false
-                }
-            }
-            Type::TypeVariable(type_variable)
-            | Type::NamedGeneric(NamedGeneric { type_var: type_variable, .. }) => {
-                match &*type_variable.borrow() {
-                    TypeBinding::Bound(binding) => {
-                        binding.contains_function_helper(type_recursion_context.recur())
-                    }
-                    TypeBinding::Unbound(_, _) => false,
-                }
-            }
-            Type::CheckedCast { from: _, to } => {
-                to.contains_function_helper(type_recursion_context.recur())
-            }
-            Type::InfixExpr(lhs, _op, rhs, _) => {
-                lhs.contains_function_helper(type_recursion_context.clone().recur())
-                    || rhs.contains_function_helper(type_recursion_context.recur())
-            }
-        }
+        self.contains_matching(|typ| matches!(typ, Type::Function(..)))
     }
 
     /// Returns true if this type is, or contains anywhere in its structure, an enum.
     pub(crate) fn contains_enum(&self) -> bool {
-        self.contains_enum_helper(TypeRecursionContext::default())
-    }
-
-    fn contains_enum_helper(&self, mut type_recursion_context: TypeRecursionContext) -> bool {
-        match self {
-            Type::FieldElement
-            | Type::Integer(_, _)
-            | Type::Bool
-            | Type::String(_)
-            | Type::Unit
-            | Type::Quoted(_)
-            | Type::TraitAsType(..)
-            | Type::Forall(..)
-            | Type::Constant(..)
-            | Type::Function(..)
-            | Type::Error => false,
-
-            Type::Reference(typ, _) => typ.contains_enum_helper(type_recursion_context.recur()),
-            Type::Array(typ, length) => {
-                length.contains_enum_helper(type_recursion_context.clone().recur())
-                    || typ.contains_enum_helper(type_recursion_context.recur())
-            }
-            Type::Vector(typ) => typ.contains_enum_helper(type_recursion_context.recur()),
-            Type::FmtString(length, typ) => {
-                length.contains_enum_helper(type_recursion_context.clone().recur())
-                    || typ.contains_enum_helper(type_recursion_context.recur())
-            }
-            Type::Tuple(types) => types
-                .iter()
-                .any(|typ| typ.contains_enum_helper(type_recursion_context.clone().recur())),
-            Type::DataType(typ, generics) => {
-                let typ = typ.borrow();
-                if typ.is_enum() {
-                    return true;
-                }
-                if type_recursion_context.insert_data_type(typ.id, generics.clone())
-                    && let Some(fields) = typ.get_fields(generics)
-                {
-                    return fields.iter().any(|(_, field, _)| {
-                        field.contains_enum_helper(type_recursion_context.clone().recur())
-                    });
-                }
-                false
-            }
-            Type::Alias(alias, generics) => {
-                if type_recursion_context.insert_alias(alias.borrow().id, generics.clone()) {
-                    alias
-                        .borrow()
-                        .get_type(generics)
-                        .contains_enum_helper(type_recursion_context.recur())
-                } else {
-                    false
-                }
-            }
-            Type::TypeVariable(type_variable)
-            | Type::NamedGeneric(NamedGeneric { type_var: type_variable, .. }) => {
-                match &*type_variable.borrow() {
-                    TypeBinding::Bound(binding) => {
-                        binding.contains_enum_helper(type_recursion_context.recur())
-                    }
-                    TypeBinding::Unbound(_, _) => false,
-                }
-            }
-            Type::CheckedCast { from: _, to } => {
-                to.contains_enum_helper(type_recursion_context.recur())
-            }
-            Type::InfixExpr(lhs, _op, rhs, _) => {
-                lhs.contains_enum_helper(type_recursion_context.clone().recur())
-                    || rhs.contains_enum_helper(type_recursion_context.recur())
-            }
-        }
+        self.contains_matching(
+            |typ| matches!(typ, Type::DataType(definition, _) if definition.borrow().is_enum()),
+        )
     }
 
     pub(crate) fn contains_type_variable(&self) -> bool {
@@ -2333,8 +2152,46 @@ impl Type {
         self.contains_type_variable_helper(false)
     }
 
-    fn contains_type_variable_helper(&self, unbound_named_generic_counts: bool) -> bool {
-        let contains = |typ: &Type| typ.contains_type_variable_helper(unbound_named_generic_counts);
+    /// `self.substitute(type_bindings).contains_unbound_type_variable()`, without building the
+    /// substituted type.
+    ///
+    /// A bound type variable or named generic is substituted as its binding, so the check
+    /// continues into the binding. One that `type_bindings` replaces is replaced by its
+    /// replacement as it is, so only the replacement is checked. A quantified type counts as
+    /// containing a type variable, whatever it quantifies over.
+    pub(crate) fn substituted_contains_unbound_type_variable(
+        &self,
+        type_bindings: &TypeBindings,
+    ) -> bool {
+        match self {
+            Type::TypeVariable(var) | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
+                match var.binding() {
+                    TypeBinding::Bound(binding) => {
+                        binding.substituted_contains_unbound_type_variable(type_bindings)
+                    }
+                    TypeBinding::Unbound(id, _) => match type_bindings.get(id) {
+                        Some((_, kind, replacement)) => {
+                            assert!(
+                                kind.unifies(&replacement.kind()),
+                                "while substituting (unbound): expected kind of unbound TypeVariable ({:?}) to match the kind of its binding ({:?})",
+                                kind,
+                                replacement.kind()
+                            );
+                            replacement.contains_unbound_type_variable()
+                        }
+                        None => matches!(self, Type::TypeVariable(_)),
+                    },
+                }
+            }
+            Type::Forall(..) => true,
+            Type::Alias(..) | Type::DataType(..) | structural_type!() => self
+                .any_child(|child| child.substituted_contains_unbound_type_variable(type_bindings)),
+        }
+    }
+
+    /// The unbound type variables (not named generics) in this type.
+    pub(crate) fn unbound_type_variables(&self, variables: &mut Vec<TypeVariable>) {
+        let mut add = |typ: &Type| typ.unbound_type_variables(variables);
         match self {
             Type::Integer(..)
             | Type::Bool
@@ -2342,33 +2199,64 @@ impl Type {
             | Type::FieldElement
             | Type::Constant(..)
             | Type::Quoted(..)
-            | Type::Error => false,
-            Type::Forall(..) => true,
-            Type::Array(typ, length) => contains(length) || contains(typ),
-            Type::Vector(typ) => contains(typ),
-            Type::String(length) => contains(length),
-            Type::FmtString(length, typ) => contains(length) || contains(typ),
-            Type::Tuple(items) | Type::DataType(_, items) | Type::Alias(_, items) => {
-                items.iter().any(contains)
+            | Type::Error
+            | Type::Forall(..) => (),
+            Type::Array(typ, length) => {
+                add(length);
+                add(typ);
             }
-            Type::TypeVariable(type_var) => match &*type_var.borrow() {
-                TypeBinding::Bound(binding) => contains(binding),
+            Type::Vector(typ) | Type::String(typ) | Type::Reference(typ, _) => add(typ),
+            Type::FmtString(length, typ) => {
+                add(length);
+                add(typ);
+            }
+            Type::Tuple(items) | Type::DataType(_, items) | Type::Alias(_, items) => {
+                items.iter().for_each(add);
+            }
+            Type::TypeVariable(type_var) => match type_var.binding() {
+                TypeBinding::Bound(binding) => add(binding),
+                TypeBinding::Unbound(..) => variables.push(type_var.clone()),
+            },
+            Type::NamedGeneric(NamedGeneric { type_var, .. }) => {
+                if let TypeBinding::Bound(binding) = type_var.binding() {
+                    add(binding);
+                }
+            }
+            Type::TraitAsType(_, _, generics) => {
+                generics.ordered.iter().for_each(&mut add);
+                generics.named.iter().for_each(|named| add(&named.typ));
+            }
+            Type::CheckedCast { from, to } | Type::InfixExpr(from, _, to, _) => {
+                add(from);
+                add(to);
+            }
+            Type::Function(args, ret, env, _) => {
+                args.iter().for_each(&mut add);
+                add(ret);
+                add(env);
+            }
+        }
+    }
+
+    fn contains_type_variable_helper(&self, unbound_named_generic_counts: bool) -> bool {
+        match self {
+            Type::Forall(..) => true,
+            Type::TypeVariable(type_var) => match type_var.binding() {
+                TypeBinding::Bound(binding) => {
+                    binding.contains_type_variable_helper(unbound_named_generic_counts)
+                }
                 TypeBinding::Unbound(_, _) => true,
             },
-            Type::NamedGeneric(NamedGeneric { type_var, .. }) => match &*type_var.borrow() {
-                TypeBinding::Bound(binding) => contains(binding),
+            Type::NamedGeneric(NamedGeneric { type_var, .. }) => match type_var.binding() {
+                TypeBinding::Bound(binding) => {
+                    binding.contains_type_variable_helper(unbound_named_generic_counts)
+                }
                 TypeBinding::Unbound(_, _) => unbound_named_generic_counts,
             },
-            Type::TraitAsType(_trait_id, _trait_name, trait_generics) => {
-                trait_generics.ordered.iter().any(contains)
-                    || trait_generics.named.iter().any(|named_type| contains(&named_type.typ))
-            }
-            Type::CheckedCast { from, to } => contains(from) || contains(to),
-            Type::Function(args, ret, env, _) => {
-                args.iter().any(contains) || contains(ret) || contains(env)
-            }
-            Type::Reference(typ, _) => contains(typ),
-            Type::InfixExpr(lhs, _, rhs, _) => contains(lhs) || contains(rhs),
+            // An alias or data type contains a type variable only through its generic arguments.
+            Type::Alias(..) | Type::DataType(..) | structural_type!() => self.any_child(|child| {
+                child.contains_type_variable_helper(unbound_named_generic_counts)
+            }),
         }
     }
 
@@ -2381,7 +2269,7 @@ impl Type {
         bindings: &mut TypeBindings,
         only_integer: bool,
     ) -> Result<(), UnificationError> {
-        let target_id = match &*var.borrow() {
+        let target_id = match var.binding() {
             TypeBinding::Bound(_) => unreachable!(),
             TypeBinding::Unbound(id, _) => *id,
         };
@@ -2393,22 +2281,22 @@ impl Type {
         let this = self.substitute(bindings).follow_bindings();
         match &this {
             Type::Integer(..) => {
-                bindings.insert(target_id, (var.clone(), Kind::Integer, this));
+                insert_pending_binding(bindings, var, Kind::Integer, this);
                 Ok(())
             }
             Type::FieldElement if !only_integer => {
-                bindings.insert(target_id, (var.clone(), Kind::IntegerOrField, this));
+                insert_pending_binding(bindings, var, Kind::IntegerOrField, this);
                 Ok(())
             }
             Type::TypeVariable(self_var) => {
-                let borrow = self_var.borrow();
-                match &*borrow {
+                let borrow = self_var.binding();
+                match borrow {
                     TypeBinding::Bound(typ) => {
                         typ.try_bind_to_polymorphic_int(var, bindings, only_integer)
                     }
                     // Avoid infinitely recursive bindings
                     TypeBinding::Unbound(id, _) if *id == target_id => Ok(()),
-                    TypeBinding::Unbound(new_target_id, Kind::IntegerOrField) => {
+                    TypeBinding::Unbound(_, Kind::IntegerOrField) => {
                         let type_var_kind = Kind::IntegerOrField;
                         if only_integer {
                             let var_clone = var.clone();
@@ -2416,29 +2304,30 @@ impl Type {
                             // Integer is more specific than IntegerOrField so we bind the type
                             // variable to Integer instead.
                             let clone = Type::TypeVariable(var_clone);
-                            bindings
-                                .insert(*new_target_id, (self_var.clone(), type_var_kind, clone));
+                            insert_pending_binding(bindings, self_var, type_var_kind, clone);
                         } else {
-                            bindings.insert(
-                                target_id,
-                                (var.clone(), Kind::IntegerOrField, this.clone()),
+                            insert_pending_binding(
+                                bindings,
+                                var,
+                                Kind::IntegerOrField,
+                                this.clone(),
                             );
                         }
                         Ok(())
                     }
-                    TypeBinding::Unbound(_new_target_id, Kind::Integer) => {
+                    TypeBinding::Unbound(_, Kind::Integer) => {
                         Kind::Integer.unify(&Kind::Integer)?;
-                        bindings.insert(target_id, (var.clone(), Kind::Integer, this.clone()));
+                        insert_pending_binding(bindings, var, Kind::Integer, this.clone());
                         Ok(())
                     }
-                    TypeBinding::Unbound(new_target_id, type_var_kind) => {
+                    TypeBinding::Unbound(_, type_var_kind) => {
                         let var_clone = var.clone();
                         // Bind to the most specific type variable kind
                         let clone_kind =
                             if only_integer { Kind::Integer } else { Kind::IntegerOrField };
                         clone_kind.unify(type_var_kind)?;
                         let clone = Type::TypeVariable(var_clone);
-                        bindings.insert(*new_target_id, (self_var.clone(), clone_kind, clone));
+                        insert_pending_binding(bindings, self_var, clone_kind, clone);
                         Ok(())
                     }
                 }
@@ -2459,7 +2348,7 @@ impl Type {
         bindings: &mut TypeBindings,
         kind: &Kind,
     ) -> Result<(), UnificationError> {
-        let target_id = match &*var.borrow() {
+        let target_id = match var.binding() {
             TypeBinding::Bound(_) => unreachable!(),
             TypeBinding::Unbound(id, _) => *id,
         };
@@ -2469,9 +2358,9 @@ impl Type {
         }
 
         let this = self.substitute(bindings).follow_bindings();
-        if let Some((binding, kind)) = this.get_inner_type_variable() {
-            match &*binding.borrow() {
-                TypeBinding::Bound(typ) => return typ.try_bind_to(var, bindings, &kind),
+        if let Some(inner) = this.get_inner_type_variable() {
+            match inner.binding() {
+                TypeBinding::Bound(typ) => return typ.try_bind_to(var, bindings, &typ.kind()),
                 // Don't recursively bind the same id to itself
                 TypeBinding::Unbound(id, _) if *id == target_id => return Ok(()),
                 TypeBinding::Unbound(..) => (),
@@ -2483,17 +2372,16 @@ impl Type {
         if this.occurs(target_id) {
             Err(UnificationError)
         } else {
-            bindings.insert(target_id, (var.clone(), this.kind(), this));
+            let kind = this.kind().into_owned();
+            insert_pending_binding(bindings, var, kind, this);
             Ok(())
         }
     }
 
-    fn get_inner_type_variable(&self) -> Option<(Shared<TypeBinding>, Kind)> {
+    fn get_inner_type_variable(&self) -> Option<&TypeVariable> {
         match self {
-            Type::TypeVariable(var) => Some((var.1.clone(), var.kind())),
-            Type::NamedGeneric(NamedGeneric { type_var, .. }) => {
-                Some((type_var.1.clone(), type_var.kind()))
-            }
+            Type::TypeVariable(var) => Some(var),
+            Type::NamedGeneric(NamedGeneric { type_var, .. }) => Some(type_var),
             Type::CheckedCast { to, .. } => to.get_inner_type_variable(),
             _ => None,
         }
@@ -2501,7 +2389,13 @@ impl Type {
 
     /// Apply the given type bindings, making them permanently visible for each
     /// clone of each type variable bound.
+    ///
+    /// Permanently is the operative word: this is for type checking, where solving a constraint
+    /// commits the inference variables it resolved and the elaborated program is meant to carry
+    /// that. A pass reading an already-elaborated program applies bindings with
+    /// [`Type::substitute`] instead.
     pub fn apply_type_bindings(bindings: TypeBindings) {
+        debug_assert_bindings_idempotent(&bindings);
         for (type_variable, _kind, binding) in bindings.into_values() {
             type_variable.bind(binding);
         }
@@ -2628,10 +2522,14 @@ impl Type {
             Type::Forall(typevars, typ) => {
                 for var in typevars {
                     bindings.entry(var.id()).or_insert_with(|| {
-                        (var.clone(), var.kind(), interner.next_type_variable_with_kind(var.kind()))
+                        (
+                            var.clone(),
+                            var.kind().into_owned(),
+                            interner.next_type_variable_with_kind(var.kind().into_owned()),
+                        )
                     });
                 }
-                let instantiated = typ.force_substitute(&bindings);
+                let instantiated = typ.substitute(&bindings);
                 (instantiated, bindings)
             }
             other => (other.clone(), bindings),
@@ -2659,12 +2557,13 @@ impl Type {
         let replacements = typevars
             .iter()
             .map(|var| {
-                let new = interner.next_type_variable_with_kind(var.kind());
-                (var.id(), (var.clone(), var.kind(), new))
+                let kind = var.kind().into_owned();
+                let new = interner.next_type_variable_with_kind(kind.clone());
+                (var.id(), (var.clone(), kind, new))
             })
             .collect();
 
-        let instantiated = self.force_substitute(&replacements);
+        let instantiated = self.substitute(&replacements);
         (instantiated, replacements)
     }
 
@@ -2701,7 +2600,7 @@ impl Type {
                 let mut replacements: TypeBindings = typevars
                     .iter()
                     .map(|var| {
-                        let kind = var.kind();
+                        let kind = var.kind().into_owned();
                         let binding = if direct_generic_ids.contains(&var.id()) {
                             turbofish_iter.next().expect("direct_count == turbofish_types.len()")
                         } else {
@@ -2722,208 +2621,152 @@ impl Type {
         }
     }
 
-    fn type_variable_id(&self) -> Option<TypeVariableId> {
-        match self {
-            Type::TypeVariable(type_var) | Type::NamedGeneric(NamedGeneric { type_var, .. }) => {
-                Some(type_var.0)
-            }
-            _ => None,
-        }
-    }
-
-    /// Substitute any type variables found within this type with the
-    /// given bindings if found. If a type variable is not found within
-    /// the given `TypeBindings`, it is unchanged.
-    pub fn substitute(&self, type_bindings: &TypeBindings) -> Type {
-        self.substitute_helper(type_bindings, false)
-    }
-
-    /// Forcibly substitute any type variables found within this type with the
-    /// given bindings if found. If a type variable is not found within
-    /// the given `TypeBindings`, it is unchanged.
+    /// Replaces each type variable that `type_bindings` maps with its replacement, in one pass:
+    /// a replacement is used as it is.
     ///
-    /// Compared to `substitute`, this function will also substitute any type variables
-    /// from `type_bindings`, even if they are bound in `self`. Since this can undo previous
-    /// bindings, this function should be avoided unless necessary. Currently, it is only
-    /// needed when handling bindings between trait methods and their corresponding impl
-    /// method during monomorphization.
-    pub fn force_substitute(&self, type_bindings: &TypeBindings) -> Type {
-        self.substitute_helper(type_bindings, true)
-    }
-
-    /// This helper function only differs in the additional parameter which, if set,
-    /// allows substitutions on already-bound type variables. This should be `false`
-    /// for most uses, but is currently needed during monomorphization when instantiating
-    /// trait functions to shed any previous bindings from recursive parent calls to the
-    /// same trait.
-    fn substitute_helper(
-        &self,
-        type_bindings: &TypeBindings,
-        substitute_bound_typevars: bool,
-    ) -> Type {
+    /// A type variable that is already bound is followed rather than looked up in
+    /// `type_bindings`. Only type checking binds type variables, and it never binds a generic
+    /// that is later instantiated, so a bound variable is never one `type_bindings` replaces.
+    pub fn substitute(&self, type_bindings: &TypeBindings) -> Type {
         if type_bindings.is_empty() {
             return self.clone();
         }
 
-        let recur_on_binding = |id, replacement: &Type| {
-            // Prevent recurring forever if there's a `T := T` binding.
-            // Following bindings to the next unbound type variable, or non-type-variable,
-            // because a type variable can be bound to a named generic which does have a replacement,
-            // in which case we can end up with an infinite loop like this:
-            // '1 is replaced by '2, where '2 is bound to T'1, which then looks again for the replacement of '1.
-            // By following the '2 to T'1 and seeing '1, we recognize that we would replace with self.
-            if replacement.follow_bindings_shallow().type_variable_id() == Some(id) {
-                replacement.clone()
-            } else {
-                replacement.substitute_helper(type_bindings, substitute_bound_typevars)
+        let substitute_binding = |type_var: &TypeVariable| match type_var.binding() {
+            TypeBinding::Bound(binding) => {
+                debug_assert!(
+                    !type_bindings.contains_key(&type_var.id()),
+                    "while substituting: type variable {:?} is bound to {binding:?} but also has a replacement in the substitution; substitute follows the binding and ignores the replacement",
+                    type_var.id(),
+                );
+                binding.substitute(type_bindings)
             }
+            TypeBinding::Unbound(id, _) => match type_bindings.get(id) {
+                Some((_, kind, replacement)) => {
+                    assert!(
+                        kind.unifies(&replacement.kind()),
+                        "while substituting (unbound): expected kind of unbound TypeVariable ({:?}) to match the kind of its binding ({:?})",
+                        kind,
+                        replacement.kind()
+                    );
+                    replacement.clone()
+                }
+                None => self.clone(),
+            },
         };
 
-        let substitute_binding = |binding: &TypeVariable| {
-            // Check the id first to allow substituting to
-            // type variables that have already been bound over.
-            // This is needed for monomorphizing trait impl methods.
-            match type_bindings.get(&binding.id()) {
-                Some((_, _kind, replacement)) if substitute_bound_typevars => {
-                    recur_on_binding(binding.id(), replacement)
+        match self {
+            Type::NamedGeneric(NamedGeneric { type_var, .. }) | Type::TypeVariable(type_var) => {
+                substitute_binding(type_var)
+            }
+            Type::Forall(typevars, _) => {
+                // Trying to substitute a variable within a nested Forall
+                // is usually impossible and indicative of an error in the type checker somewhere.
+                for var in typevars {
+                    assert!(!type_bindings.contains_key(&var.id()));
                 }
-                _ => match &*binding.borrow() {
+                self.map_children(|child| child.substitute(type_bindings))
+            }
+            // Only the generic arguments of a data type or alias are substituted, not its fields
+            // or aliased type: substituting fields can lead to infinite recursion, and fields are
+            // not matched when type checking.
+            Type::Alias(..) | Type::DataType(..) | structural_type!() => {
+                self.map_children(|child| child.substitute(type_bindings))
+            }
+        }
+    }
+
+    /// `self.substitute(type_bindings).follow_bindings()`, in one walk that builds no intermediate
+    /// type.
+    ///
+    /// The walk visits `self` the way [`Self::substitute`] does and builds what
+    /// [`Self::follow_bindings`] would make of each part of the substituted type:
+    /// - a bound type variable stands for its binding, which `substitute` substitutes in turn, so
+    ///   the walk continues into the binding with the same substitution;
+    /// - a type variable that `type_bindings` replaces stands for its replacement as it is, so the
+    ///   replacement is only followed, not substituted;
+    /// - an alias is substituted in its generic arguments only, and following expands it, so it is
+    ///   substituted and then followed (as is a quantified type, which following rejects);
+    /// - every other type is rebuilt from its children.
+    ///
+    /// So a type variable bound to `[?g]`, where `type_bindings` replaces `?g` with `?h`, gives
+    /// `[?h]` followed, even if `type_bindings` also replaces `?h`.
+    ///
+    /// The recursion depth is counted at the same types as in `follow_bindings`, so this panics on
+    /// the same types too.
+    pub fn substitute_and_follow_bindings(&self, type_bindings: &TypeBindings) -> Type {
+        fn helper(this: &Type, type_bindings: &TypeBindings, depth: u32) -> Type {
+            if let Type::TypeVariable(var)
+            | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) = this
+            {
+                match var.binding() {
                     TypeBinding::Bound(binding) => {
-                        binding.substitute_helper(type_bindings, substitute_bound_typevars)
+                        debug_assert!(
+                            !type_bindings.contains_key(&var.id()),
+                            "while substituting: type variable {:?} is bound to {binding:?} but also has a replacement in the substitution; substitute follows the binding and ignores the replacement",
+                            var.id(),
+                        );
+                        return helper(binding, type_bindings, depth);
                     }
-                    TypeBinding::Unbound(id, _) => match type_bindings.get(id) {
-                        Some((_, kind, replacement)) => {
+                    TypeBinding::Unbound(id, _) => {
+                        if let Some((_, kind, replacement)) = type_bindings.get(id) {
                             assert!(
                                 kind.unifies(&replacement.kind()),
                                 "while substituting (unbound): expected kind of unbound TypeVariable ({:?}) to match the kind of its binding ({:?})",
                                 kind,
                                 replacement.kind()
                             );
-                            recur_on_binding(binding.id(), replacement)
+                            return follow_bindings_from_depth(replacement, depth);
                         }
-                        None => self.clone(),
-                    },
-                },
-            }
-        };
-
-        match self {
-            Type::Array(element, size) => {
-                let size = size.substitute_helper(type_bindings, substitute_bound_typevars);
-                let element = element.substitute_helper(type_bindings, substitute_bound_typevars);
-                Type::Array(Box::new(element), Box::new(size))
-            }
-            Type::Vector(element) => {
-                let element = element.substitute_helper(type_bindings, substitute_bound_typevars);
-                Type::Vector(Box::new(element))
-            }
-            Type::String(size) => {
-                let size = size.substitute_helper(type_bindings, substitute_bound_typevars);
-                Type::String(Box::new(size))
-            }
-            Type::FmtString(size, fields) => {
-                let size = size.substitute_helper(type_bindings, substitute_bound_typevars);
-                let fields = fields.substitute_helper(type_bindings, substitute_bound_typevars);
-                Type::FmtString(Box::new(size), Box::new(fields))
-            }
-            Type::CheckedCast { from, to } => {
-                let from = from.substitute_helper(type_bindings, substitute_bound_typevars);
-                let to = to.substitute_helper(type_bindings, substitute_bound_typevars);
-                Type::CheckedCast { from: Box::new(from), to: Box::new(to) }
-            }
-            Type::NamedGeneric(NamedGeneric { type_var, .. }) | Type::TypeVariable(type_var) => {
-                substitute_binding(type_var)
-            }
-            // Do not substitute fields, it can lead to infinite recursion
-            // and we should not match fields when type checking anyway.
-            Type::DataType(fields, args) => {
-                let args = vecmap(args, |arg| {
-                    arg.substitute_helper(type_bindings, substitute_bound_typevars)
-                });
-                Type::DataType(fields.clone(), args)
-            }
-            Type::Alias(alias, args) => {
-                let args = vecmap(args, |arg| {
-                    arg.substitute_helper(type_bindings, substitute_bound_typevars)
-                });
-                Type::Alias(alias.clone(), args)
-            }
-            Type::Tuple(fields) => {
-                let fields = vecmap(fields, |field| {
-                    field.substitute_helper(type_bindings, substitute_bound_typevars)
-                });
-                Type::Tuple(fields)
-            }
-            Type::Forall(typevars, typ) => {
-                // Trying to substitute_helper a variable within a nested Forall
-                // is usually impossible and indicative of an error in the type checker somewhere.
-                for var in typevars {
-                    assert!(!type_bindings.contains_key(&var.id()));
+                    }
                 }
-                let typ = Box::new(typ.substitute_helper(type_bindings, substitute_bound_typevars));
-                Type::Forall(typevars.clone(), typ)
-            }
-            Type::Function(args, ret, env, unconstrained) => {
-                let args = vecmap(args, |arg| {
-                    arg.substitute_helper(type_bindings, substitute_bound_typevars)
-                });
-                let ret = Box::new(ret.substitute_helper(type_bindings, substitute_bound_typevars));
-                let env = Box::new(env.substitute_helper(type_bindings, substitute_bound_typevars));
-                Type::Function(args, ret, env, *unconstrained)
-            }
-            Type::Reference(element, mutable) => Type::Reference(
-                Box::new(element.substitute_helper(type_bindings, substitute_bound_typevars)),
-                *mutable,
-            ),
-
-            Type::TraitAsType(s, name, generics) => {
-                let ordered = vecmap(&generics.ordered, |arg| {
-                    arg.substitute_helper(type_bindings, substitute_bound_typevars)
-                });
-                let named = vecmap(&generics.named, |arg| {
-                    let typ = arg.typ.substitute_helper(type_bindings, substitute_bound_typevars);
-                    NamedType { name: arg.name.clone(), typ }
-                });
-                Type::TraitAsType(*s, name.clone(), TraitGenerics { ordered, named })
-            }
-            Type::InfixExpr(lhs, op, rhs, inversion) => {
-                let lhs = lhs.substitute_helper(type_bindings, substitute_bound_typevars);
-                let rhs = rhs.substitute_helper(type_bindings, substitute_bound_typevars);
-                Type::InfixExpr(Box::new(lhs), *op, Box::new(rhs), *inversion)
             }
 
-            Type::FieldElement
-            | Type::Integer(_, _)
-            | Type::Bool
-            | Type::Constant(_)
-            | Type::Error
-            | Type::Quoted(_)
-            | Type::Unit => self.clone(),
+            match this {
+                Type::Alias(..) | Type::Forall(..) => {
+                    follow_bindings_from_depth(&this.substitute(type_bindings), depth)
+                }
+                Type::TypeVariable(..) | Type::NamedGeneric(..) => {
+                    follow_bindings_from_depth(this, depth)
+                }
+                Type::DataType(..) | structural_type!() => {
+                    if depth >= TYPE_RECURSION_LIMIT {
+                        panic!("Type recursion limit reached - types are too large")
+                    }
+                    this.map_children(|child| helper(child, type_bindings, depth + 1))
+                }
+            }
         }
+
+        if type_bindings.is_empty() {
+            return self.follow_bindings();
+        }
+        helper(self, type_bindings, 0)
+    }
+
+    /// Like [`Self::substitute`], but also substitutes inside each replacement, so a type variable
+    /// mapped to another one mapped to `Field` gives `Field`.
+    ///
+    /// Bindings built by unification are idempotent, so for them this gives the same result as
+    /// [`Self::substitute`]. It stops after one pass more than there are bindings, so it also ends
+    /// on bindings that hold a cycle (`?A -> W<?A>`), with a type variable left inside.
+    pub fn substitute_fully(&self, type_bindings: &TypeBindings) -> Type {
+        let mut typ = self.clone();
+        for _ in 0..=type_bindings.len() {
+            let next = typ.substitute(type_bindings);
+            if next == typ {
+                break;
+            }
+            typ = next;
+        }
+        typ
     }
 
     /// True if the given `TypeVariableId` is free anywhere within self
     pub fn occurs(&self, target_id: TypeVariableId) -> bool {
         match self {
-            Type::Array(elem, len) => len.occurs(target_id) || elem.occurs(target_id),
-            Type::Vector(elem) => elem.occurs(target_id),
-            Type::String(len) => len.occurs(target_id),
-            Type::FmtString(len, fields) => {
-                let len_occurs = len.occurs(target_id);
-                let field_occurs = fields.occurs(target_id);
-                len_occurs || field_occurs
-            }
-            Type::DataType(_, generic_args) | Type::Alias(_, generic_args) => {
-                generic_args.iter().any(|arg| arg.occurs(target_id))
-            }
-            Type::TraitAsType(_, _, args) => {
-                args.ordered.iter().any(|arg| arg.occurs(target_id))
-                    || args.named.iter().any(|arg| arg.typ.occurs(target_id))
-            }
-            Type::Tuple(fields) => fields.iter().any(|field| field.occurs(target_id)),
-            Type::CheckedCast { from, to } => from.occurs(target_id) || to.occurs(target_id),
             Type::NamedGeneric(NamedGeneric { type_var, .. }) | Type::TypeVariable(type_var) => {
-                match &*type_var.borrow() {
+                match type_var.binding() {
                     TypeBinding::Bound(binding) => {
                         type_var.id() == target_id || binding.occurs(target_id)
                     }
@@ -2933,21 +2776,11 @@ impl Type {
             Type::Forall(typevars, typ) => {
                 !typevars.iter().any(|var| var.id() == target_id) && typ.occurs(target_id)
             }
-            Type::Function(args, ret, env, _unconstrained) => {
-                args.iter().any(|arg| arg.occurs(target_id))
-                    || ret.occurs(target_id)
-                    || env.occurs(target_id)
+            // The fields of a data type and the aliased type of an alias can only mention
+            // type variables through the generic arguments.
+            Type::Alias(..) | Type::DataType(..) | structural_type!() => {
+                self.any_child(|child| child.occurs(target_id))
             }
-            Type::Reference(element, _) => element.occurs(target_id),
-            Type::InfixExpr(lhs, _op, rhs, _) => lhs.occurs(target_id) || rhs.occurs(target_id),
-
-            Type::FieldElement
-            | Type::Integer(_, _)
-            | Type::Bool
-            | Type::Constant(_)
-            | Type::Error
-            | Type::Quoted(_)
-            | Type::Unit => false,
         }
     }
 
@@ -2958,108 +2791,45 @@ impl Type {
     ///
     /// Expected to be called on an instantiated type (with no `Type::Foralls`)
     pub fn follow_bindings(&self) -> Type {
-        fn helper(this: &Type, mut i: u32) -> Type {
-            if i >= TYPE_RECURSION_LIMIT {
-                panic!("Type recursion limit reached - types are too large")
-            }
-            i += 1;
-            let recur = |typ| helper(typ, i);
-
-            use Type::*;
-            match this {
-                Array(elem, size) => Array(Box::new(recur(elem)), Box::new(recur(size))),
-                Vector(elem) => Vector(Box::new(recur(elem))),
-                String(size) => String(Box::new(recur(size))),
-                FmtString(size, args) => {
-                    let size = Box::new(recur(size));
-                    let args = Box::new(recur(args));
-                    FmtString(size, args)
-                }
-                DataType(def, args) => {
-                    let args = vecmap(args, recur);
-                    DataType(def.clone(), args)
-                }
-                Alias(def, args) => {
-                    // We don't need to vecmap(args, recur) since we're recursively
-                    // calling recur here already.
-                    recur(&def.borrow().get_type(args))
-                }
-                Tuple(args) => Tuple(vecmap(args, recur)),
-                CheckedCast { from, to } => {
-                    let from = Box::new(recur(from));
-                    let to = Box::new(recur(to));
-                    CheckedCast { from, to }
-                }
-                TypeVariable(var) | NamedGeneric(types::NamedGeneric { type_var: var, .. }) => {
-                    if let TypeBinding::Bound(typ) = &*var.borrow() {
-                        return recur(typ);
-                    }
-                    this.clone()
-                }
-                Function(args, ret, env, unconstrained) => {
-                    let args = vecmap(args, recur);
-                    let ret = Box::new(recur(ret));
-                    let env = Box::new(recur(env));
-                    Function(args, ret, env, *unconstrained)
-                }
-
-                Reference(element, mutable) => Reference(Box::new(recur(element)), *mutable),
-
-                TraitAsType(s, name, args) => {
-                    let ordered = vecmap(&args.ordered, recur);
-                    let named = vecmap(&args.named, |arg| NamedType {
-                        name: arg.name.clone(),
-                        typ: recur(&arg.typ),
-                    });
-                    TraitAsType(*s, name.clone(), TraitGenerics { ordered, named })
-                }
-                InfixExpr(lhs, op, rhs, inversion) => {
-                    let lhs = recur(lhs);
-                    let rhs = recur(rhs);
-                    InfixExpr(Box::new(lhs), *op, Box::new(rhs), *inversion)
-                }
-
-                // Expect that this function should only be called on instantiated types
-                Forall(..) => unreachable!(),
-                FieldElement | Integer(_, _) | Bool | Constant(_) | Unit | Quoted(_) | Error => {
-                    this.clone()
-                }
-            }
-        }
-        helper(self, 0)
+        follow_bindings_from_depth(self, 0)
     }
 
     /// Follow bindings if this is a type variable or generic to the first non-type-variable
     /// type. Unlike `follow_bindings`, this won't recursively follow any bindings on any
     /// fields or arguments of this type.
-    pub fn follow_bindings_shallow(&self) -> Cow<Type> {
+    ///
+    /// Borrows from `self` unless it has to expand a type alias on the way, since a bound type
+    /// variable's binding can be read in place.
+    pub fn follow_bindings_shallow(&self) -> Cow<'_, Type> {
+        /// One step of following: the type this one stands for, if it stands for another.
+        fn step(typ: &Type) -> Option<Cow<'_, Type>> {
+            match typ {
+                Type::TypeVariable(var)
+                | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => match var.binding() {
+                    TypeBinding::Bound(bound) => Some(Cow::Borrowed(bound)),
+                    TypeBinding::Unbound(..) => None,
+                },
+                Type::Alias(alias_def, generics) => {
+                    Some(Cow::Owned(alias_def.borrow().get_type(generics)))
+                }
+                _ => None,
+            }
+        }
+
         let mut this = Cow::Borrowed(self);
         for _ in 0..TYPE_RECURSION_LIMIT {
-            match this.as_ref() {
-                Type::TypeVariable(var)
-                | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
-                    let binding = var.borrow();
-                    if let TypeBinding::Bound(typ) = &*binding {
-                        let typ = typ.clone();
-                        drop(binding);
-                        this = Cow::Owned(typ);
-                    } else {
-                        drop(binding);
-                        return this;
-                    }
-                }
-                Type::Alias(alias_def, generics) => {
-                    let typ = alias_def.borrow().get_type(generics);
-                    this = Cow::Owned(typ);
-                }
-                _ => return this,
+            let next = match &this {
+                Cow::Borrowed(typ) => step(typ),
+                // A type reached through an alias expansion is owned, so what it stands for has to
+                // be owned too.
+                Cow::Owned(typ) => step(typ).map(|next| Cow::Owned(next.into_owned())),
+            };
+            match next {
+                Some(next) => this = next,
+                None => return this,
             }
         }
         panic!("Type recursion limit reached - types are too large")
-    }
-
-    pub fn from_generics(generics: &GenericTypeVars) -> Vec<Type> {
-        vecmap(generics, |var| Type::TypeVariable(var.clone()))
     }
 
     /// Replace any [`Type::NamedGeneric`] in this type with a [`Type::TypeVariable`]
@@ -3072,84 +2842,172 @@ impl Type {
     /// they are unbindable during type checking.
     pub fn replace_named_generics_with_type_variables(&mut self) {
         match self {
-            Type::FieldElement
-            | Type::Constant(_)
-            | Type::Integer(_, _)
-            | Type::Bool
-            | Type::Unit
-            | Type::Error
-            | Type::Quoted(_) => (),
-
-            Type::Array(elem, len) => {
-                len.replace_named_generics_with_type_variables();
-                elem.replace_named_generics_with_type_variables();
-            }
-
-            Type::Vector(elem) => elem.replace_named_generics_with_type_variables(),
-            Type::String(len) => len.replace_named_generics_with_type_variables(),
-            Type::FmtString(len, captures) => {
-                len.replace_named_generics_with_type_variables();
-                captures.replace_named_generics_with_type_variables();
-            }
-            Type::Tuple(fields) => {
-                for field in fields {
-                    field.replace_named_generics_with_type_variables();
-                }
-            }
-            Type::DataType(_, generics) => {
-                for generic in generics {
-                    generic.replace_named_generics_with_type_variables();
-                }
-            }
             Type::Alias(alias, generics) => {
                 let mut typ = alias.borrow().get_type(generics);
                 typ.replace_named_generics_with_type_variables();
                 *self = typ;
             }
             Type::TypeVariable(var) => {
-                let var = var.borrow();
-                if let TypeBinding::Bound(binding) = &*var {
-                    let binding = binding.clone();
-                    drop(var);
-                    *self = binding;
+                if let TypeBinding::Bound(binding) = var.binding() {
+                    *self = binding.clone();
                 }
-            }
-            Type::TraitAsType(_, _, generics) => {
-                for generic in &mut generics.ordered {
-                    generic.replace_named_generics_with_type_variables();
-                }
-                for generic in &mut generics.named {
-                    generic.typ.replace_named_generics_with_type_variables();
-                }
-            }
-            Type::CheckedCast { from, to } => {
-                from.replace_named_generics_with_type_variables();
-                to.replace_named_generics_with_type_variables();
             }
             Type::NamedGeneric(NamedGeneric { type_var, .. }) => {
-                let type_binding = type_var.borrow();
-                if let TypeBinding::Bound(binding) = &*type_binding {
+                if let TypeBinding::Bound(binding) = type_var.binding() {
                     let mut binding = binding.clone();
-                    drop(type_binding);
                     binding.replace_named_generics_with_type_variables();
                     *self = binding;
                 } else {
-                    drop(type_binding);
                     *self = Type::TypeVariable(type_var.clone());
                 }
             }
-            Type::Function(args, ret, env, _unconstrained) => {
-                for arg in args {
-                    arg.replace_named_generics_with_type_variables();
-                }
-                ret.replace_named_generics_with_type_variables();
-                env.replace_named_generics_with_type_variables();
+            Type::DataType(..) | Type::Forall(..) | structural_type!() => {
+                self.for_each_child_mut(Type::replace_named_generics_with_type_variables);
             }
-            Type::Reference(elem, _) => elem.replace_named_generics_with_type_variables(),
-            Type::Forall(_, typ) => typ.replace_named_generics_with_type_variables(),
+        }
+    }
+
+    /// Returns true if `f` returns true for any type directly nested in this one.
+    ///
+    /// The children of a type are the types written inside it: the element and length of an
+    /// array, the generic arguments of a data type, alias or trait, the parameters, return type
+    /// and environment of a function, and so on. Type variable bindings, alias targets and data
+    /// type fields are not children; callers handle those variants themselves and match the
+    /// rest with `structural_type!()`.
+    pub(crate) fn any_child(&self, mut f: impl FnMut(&Type) -> bool) -> bool {
+        match self {
+            Type::FieldElement
+            | Type::Constant(..)
+            | Type::Integer(..)
+            | Type::Bool
+            | Type::Unit
+            | Type::Error
+            | Type::Quoted(_)
+            | Type::TypeVariable(_)
+            | Type::NamedGeneric(_) => false,
+            Type::Vector(elem) | Type::String(elem) | Type::Reference(elem, _) => f(elem),
+            Type::Forall(_, typ) => f(typ),
+            Type::Array(elem, len) => f(len) || f(elem),
+            Type::FmtString(len, captures) => f(len) || f(captures),
+            Type::CheckedCast { from, to } => f(from) || f(to),
+            Type::InfixExpr(lhs, _op, rhs, _) => f(lhs) || f(rhs),
+            Type::Tuple(items) | Type::DataType(_, items) | Type::Alias(_, items) => {
+                items.iter().any(f)
+            }
+            Type::TraitAsType(_, _, generics) => {
+                generics.ordered.iter().any(&mut f) || generics.named.iter().any(|n| f(&n.typ))
+            }
+            Type::Function(args, ret, env, _unconstrained) => {
+                args.iter().any(&mut f) || f(ret) || f(env)
+            }
+        }
+    }
+
+    /// Calls `f` on each type directly nested in this one. See [`Type::any_child`] for what
+    /// counts as a child.
+    pub(crate) fn for_each_child(&self, mut f: impl FnMut(&Type)) {
+        self.any_child(|child| {
+            f(child);
+            false
+        });
+    }
+
+    /// Calls `f` on each type directly nested in this one, allowing it to be modified in place.
+    /// See [`Type::any_child`] for what counts as a child.
+    pub(crate) fn for_each_child_mut(&mut self, mut f: impl FnMut(&mut Type)) {
+        match self {
+            Type::FieldElement
+            | Type::Constant(..)
+            | Type::Integer(..)
+            | Type::Bool
+            | Type::Unit
+            | Type::Error
+            | Type::Quoted(_)
+            | Type::TypeVariable(_)
+            | Type::NamedGeneric(_) => (),
+            Type::Vector(elem) | Type::String(elem) | Type::Reference(elem, _) => f(elem),
+            Type::Forall(_, typ) => f(typ),
+            Type::Array(elem, len) => {
+                f(len);
+                f(elem);
+            }
+            Type::FmtString(len, captures) => {
+                f(len);
+                f(captures);
+            }
+            Type::CheckedCast { from, to } => {
+                f(from);
+                f(to);
+            }
             Type::InfixExpr(lhs, _op, rhs, _) => {
-                lhs.replace_named_generics_with_type_variables();
-                rhs.replace_named_generics_with_type_variables();
+                f(lhs);
+                f(rhs);
+            }
+            Type::Tuple(items) | Type::DataType(_, items) | Type::Alias(_, items) => {
+                items.iter_mut().for_each(f);
+            }
+            Type::TraitAsType(_, _, generics) => {
+                generics.ordered.iter_mut().for_each(&mut f);
+                generics.named.iter_mut().for_each(|named| f(&mut named.typ));
+            }
+            Type::Function(args, ret, env, _unconstrained) => {
+                args.iter_mut().for_each(&mut f);
+                f(ret);
+                f(env);
+            }
+        }
+    }
+
+    /// Returns a copy of this type with `f` applied to each type directly nested in it.
+    /// See [`Type::any_child`] for what counts as a child.
+    pub(crate) fn map_children(&self, f: impl FnMut(&Type) -> Type) -> Type {
+        let mut f = f;
+        let mut map = |typ: &Type| Box::new(f(typ));
+        match self {
+            Type::FieldElement
+            | Type::Constant(..)
+            | Type::Integer(..)
+            | Type::Bool
+            | Type::Unit
+            | Type::Error
+            | Type::Quoted(_)
+            | Type::TypeVariable(_)
+            | Type::NamedGeneric(_) => self.clone(),
+            Type::Vector(elem) => Type::Vector(map(elem)),
+            Type::String(len) => Type::String(map(len)),
+            Type::Reference(elem, mutable) => Type::Reference(map(elem), *mutable),
+            Type::Forall(typevars, typ) => Type::Forall(typevars.clone(), map(typ)),
+            Type::Array(elem, len) => {
+                let len = map(len);
+                Type::Array(map(elem), len)
+            }
+            Type::FmtString(len, captures) => {
+                let len = map(len);
+                Type::FmtString(len, map(captures))
+            }
+            Type::CheckedCast { from, to } => {
+                let from = map(from);
+                Type::CheckedCast { from, to: map(to) }
+            }
+            Type::InfixExpr(lhs, op, rhs, inversion) => {
+                let lhs = map(lhs);
+                Type::InfixExpr(lhs, *op, map(rhs), *inversion)
+            }
+            Type::Tuple(items) => Type::Tuple(vecmap(items, |item| *map(item))),
+            Type::DataType(def, args) => Type::DataType(def.clone(), vecmap(args, |a| *map(a))),
+            Type::Alias(def, args) => Type::Alias(def.clone(), vecmap(args, |a| *map(a))),
+            Type::TraitAsType(id, name, generics) => {
+                let ordered = vecmap(&generics.ordered, |arg| *map(arg));
+                let named = vecmap(&generics.named, |arg| NamedType {
+                    name: arg.name.clone(),
+                    typ: *map(&arg.typ),
+                });
+                Type::TraitAsType(*id, name.clone(), TraitGenerics { ordered, named })
+            }
+            Type::Function(args, ret, env, unconstrained) => {
+                let args = vecmap(args, |arg| *map(arg));
+                let ret = map(ret);
+                Type::Function(args, ret, map(env), *unconstrained)
             }
         }
     }
@@ -3166,73 +3024,18 @@ impl Type {
                 return;
             }
             match typ {
-                Type::FieldElement
-                | Type::Constant(_)
-                | Type::Integer(_, _)
-                | Type::Bool
-                | Type::Unit
-                | Type::Error
-                | Type::Quoted(_) => (),
-
-                Type::Array(elem, len) => {
-                    go(len, f, limit);
-                    go(elem, f, limit);
-                }
-
-                Type::Vector(elem) => go(elem, f, limit),
-                Type::String(len) => go(len, f, limit),
-                Type::FmtString(len, captures) => {
-                    go(len, f, limit);
-                    go(captures, f, limit);
-                }
-                Type::Tuple(fields) => {
-                    for field in fields {
-                        go(field, f, limit);
-                    }
-                }
-                Type::DataType(_, generics) => {
-                    for generic in generics {
-                        go(generic, f, limit);
-                    }
-                }
-                Type::Alias(alias, generics) => {
-                    for generic in generics {
-                        go(generic, f, limit);
-                    }
-                    go(&alias.borrow().typ, f, limit);
-                }
                 Type::TypeVariable(var)
                 | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
-                    let var = var.borrow();
-                    if let TypeBinding::Bound(binding) = &*var {
+                    if let TypeBinding::Bound(binding) = var.binding() {
                         go(binding, f, limit);
                     }
                 }
-                Type::TraitAsType(_, _, generics) => {
-                    for generic in &generics.ordered {
-                        go(generic, f, limit);
-                    }
-                    for generic in &generics.named {
-                        go(&generic.typ, f, limit);
-                    }
+                Type::Alias(alias, _) => {
+                    typ.for_each_child(|child| go(child, f, limit));
+                    go(&alias.borrow().typ, f, limit);
                 }
-                Type::CheckedCast { from, to } => {
-                    go(from, f, limit);
-                    go(to, f, limit);
-                }
-
-                Type::Function(args, ret, env, _unconstrained) => {
-                    for arg in args {
-                        go(arg, f, limit);
-                    }
-                    go(ret, f, limit);
-                    go(env, f, limit);
-                }
-                Type::Reference(elem, _) => go(elem, f, limit),
-                Type::Forall(_, typ) => go(typ, f, limit),
-                Type::InfixExpr(lhs, _op, rhs, _) => {
-                    go(lhs, f, limit);
-                    go(rhs, f, limit);
+                Type::DataType(..) | Type::Forall(..) | structural_type!() => {
+                    typ.for_each_child(|child| go(child, f, limit));
                 }
             }
         }
@@ -3258,19 +3061,16 @@ impl Type {
                 Some(max)
             }
             Type::Bool => Some(1),
-            Type::TypeVariable(var) => {
-                let binding = &var.1;
-                match &*binding.borrow() {
-                    TypeBinding::Unbound(_, type_var_kind) => match type_var_kind {
-                        Kind::Any | Kind::Normal | Kind::Integer | Kind::IntegerOrField => None,
-                        Kind::Numeric(typ) => typ.integral_maximum_size(),
-                    },
-                    TypeBinding::Bound(typ) => typ.integral_maximum_size(),
-                }
-            }
+            Type::TypeVariable(var) => match var.binding() {
+                TypeBinding::Unbound(_, type_var_kind) => match type_var_kind {
+                    Kind::Any | Kind::Normal | Kind::Integer | Kind::IntegerOrField => None,
+                    Kind::Numeric(typ) => typ.integral_maximum_size(),
+                },
+                TypeBinding::Bound(typ) => typ.integral_maximum_size(),
+            },
             Type::Alias(alias, args) => alias.borrow().get_type(args).integral_maximum_size(),
             Type::CheckedCast { to, .. } => to.integral_maximum_size(),
-            Type::NamedGeneric(NamedGeneric { type_var, .. }) => match &*type_var.borrow() {
+            Type::NamedGeneric(NamedGeneric { type_var, .. }) => match type_var.binding() {
                 TypeBinding::Bound(typ) => typ.integral_maximum_size(),
                 TypeBinding::Unbound(_, kind) => kind.integral_maximum_size(),
             },
@@ -3309,16 +3109,13 @@ impl Type {
                 Some(-(1i128 << max_bit_size))
             }
             Type::Bool => Some(0),
-            Type::TypeVariable(var) => {
-                let binding = &var.1;
-                match &*binding.borrow() {
-                    TypeBinding::Unbound(_, type_var_kind) => match type_var_kind {
-                        Kind::Any | Kind::Normal | Kind::Integer | Kind::IntegerOrField => None,
-                        Kind::Numeric(typ) => typ.integral_minimum_size(),
-                    },
-                    TypeBinding::Bound(typ) => typ.integral_minimum_size(),
-                }
-            }
+            Type::TypeVariable(var) => match var.binding() {
+                TypeBinding::Unbound(_, type_var_kind) => match type_var_kind {
+                    Kind::Any | Kind::Normal | Kind::Integer | Kind::IntegerOrField => None,
+                    Kind::Numeric(typ) => typ.integral_minimum_size(),
+                },
+                TypeBinding::Bound(typ) => typ.integral_minimum_size(),
+            },
             _ => None,
         }
     }
@@ -3428,7 +3225,7 @@ impl From<&Type> for PrintableType {
                 }
                 Signedness::Signed => PrintableType::SignedInteger { width: (*bit_width).into() },
             },
-            Type::TypeVariable(binding) => match &*binding.borrow() {
+            Type::TypeVariable(binding) => match binding.binding() {
                 TypeBinding::Bound(typ) => typ.into(),
                 TypeBinding::Unbound(_, Kind::Integer) => Type::default_int_type().into(),
                 TypeBinding::Unbound(_, Kind::IntegerOrField) => {
@@ -3512,8 +3309,7 @@ impl std::fmt::Debug for Type {
                 Signedness::Unsigned => write!(f, "u{num_bits}"),
             },
             Type::TypeVariable(var) => {
-                let binding = &var.1;
-                let binding = &*binding.borrow();
+                let binding = var.binding();
                 if let TypeBinding::Unbound(_, type_var_kind) = binding {
                     match type_var_kind {
                         Kind::Any | Kind::Normal => write!(f, "{var:?}"),
@@ -3559,7 +3355,7 @@ impl std::fmt::Debug for Type {
             Type::Error => write!(f, "error"),
             Type::CheckedCast { to, .. } => write!(f, "{to:?}"),
             Type::NamedGeneric(NamedGeneric { type_var, name, original_type_var_id, .. }) => {
-                match type_var.kind() {
+                match &*type_var.kind() {
                     Kind::Any | Kind::Normal | Kind::Integer | Kind::IntegerOrField => {
                         write!(f, "{name}{type_var:?}")?;
                     }
@@ -3613,7 +3409,7 @@ impl std::fmt::Debug for TypeVariable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self.id())?;
 
-        if let TypeBinding::Bound(typ) = &*self.borrow() {
+        if let TypeBinding::Bound(typ) = self.binding() {
             write!(f, " -> {typ:?}")?;
         }
         Ok(())
@@ -3628,11 +3424,19 @@ impl std::fmt::Debug for DataType {
 
 impl std::hash::Hash for Type {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        if let Some((variable, kind)) = self.get_inner_type_variable() {
-            kind.hash(state);
-            if let TypeBinding::Bound(typ) = &*variable.borrow() {
-                typ.hash(state);
-                return;
+        // `Type::eq` compares a `CheckedCast` against its `to` type and ignores the wrapper, so the
+        // hash has to ignore it as well: equal types must hash equally, or a `HashMap` keyed by
+        // `Type` misses on keys it considers equal.
+        if let Type::CheckedCast { to, .. } = self {
+            return to.hash(state);
+        }
+
+        // A bound type variable compares equal to the type it is bound to, so it hashes as that
+        // type too.
+        if let Some(variable) = self.get_inner_type_variable() {
+            match variable.binding() {
+                TypeBinding::Bound(typ) => return typ.hash(state),
+                TypeBinding::Unbound(_, kind) => kind.hash(state),
             }
         }
 
@@ -3665,13 +3469,6 @@ impl std::hash::Hash for Type {
                 alias.hash(state);
                 args.hash(state);
             }
-            Type::NamedGeneric(NamedGeneric { type_var, implicit: true, .. }) => {
-                // An implicitly added unbound named generic's hash must be the same as any other
-                // implicitly added unbound named generic's hash.
-                if !type_var.borrow().is_unbound() {
-                    type_var.hash(state);
-                }
-            }
             Type::TypeVariable(var) | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
                 var.hash(state);
             }
@@ -3693,7 +3490,9 @@ impl std::hash::Hash for Type {
                 vars.hash(state);
                 typ.hash(state);
             }
-            Type::CheckedCast { to, .. } => to.hash(state),
+            Type::CheckedCast { .. } => {
+                unreachable!("`CheckedCast` is hashed through its `to` type above")
+            }
             Type::Constant(value) => value.hash(state),
             Type::Quoted(typ) => typ.hash(state),
             Type::InfixExpr(lhs, op, rhs, _) => {
@@ -3707,21 +3506,25 @@ impl std::hash::Hash for Type {
 
 impl PartialEq for Type {
     fn eq(&self, other: &Self) -> bool {
-        if let Some((variable, kind)) = self.get_inner_type_variable() {
-            if kind != other.kind() {
-                return false;
-            }
-            if let TypeBinding::Bound(typ) = &*variable.borrow() {
-                return typ == other;
+        if let Some(variable) = self.get_inner_type_variable() {
+            match variable.binding() {
+                TypeBinding::Bound(typ) => return typ.kind() == other.kind() && typ == other,
+                TypeBinding::Unbound(_, kind) => {
+                    if *kind != *other.kind() {
+                        return false;
+                    }
+                }
             }
         }
 
-        if let Some((variable, other_kind)) = other.get_inner_type_variable() {
-            if self.kind() != other_kind {
-                return false;
-            }
-            if let TypeBinding::Bound(typ) = &*variable.borrow() {
-                return self == typ;
+        if let Some(variable) = other.get_inner_type_variable() {
+            match variable.binding() {
+                TypeBinding::Bound(typ) => return self.kind() == typ.kind() && self == typ,
+                TypeBinding::Unbound(_, other_kind) => {
+                    if *self.kind() != *other_kind {
+                        return false;
+                    }
+                }
             }
         }
 
@@ -3768,26 +3571,6 @@ impl PartialEq for Type {
             (InfixExpr(l_lhs, l_op, l_rhs, _), InfixExpr(r_lhs, r_op, r_rhs, _)) => {
                 l_lhs == r_lhs && l_op == r_op && l_rhs == r_rhs
             }
-            // Two implicitly added unbound named generics are equal
-            (
-                NamedGeneric(types::NamedGeneric {
-                    type_var: lhs_var,
-                    implicit: true,
-                    name: lhs_name,
-                    ..
-                }),
-                NamedGeneric(types::NamedGeneric {
-                    type_var: rhs_var,
-                    implicit: true,
-                    name: rhs_name,
-                    ..
-                }),
-            ) => {
-                lhs_var.borrow().is_unbound()
-                    && rhs_var.borrow().is_unbound()
-                    && lhs_name == rhs_name
-                    || lhs_var.id() == rhs_var.id()
-            }
             // Special case: we consider unbound named generics and type variables to be equal to each
             // other if their type variable ids match. This is important for some corner cases in
             // monomorphization where we call `replace_named_generics_with_type_variables` but
@@ -3802,12 +3585,238 @@ impl PartialEq for Type {
     }
 }
 
+/// [`Type::follow_bindings`] of `typ`, found `depth` types deep into the type being followed.
+fn follow_bindings_from_depth(typ: &Type, mut depth: u32) -> Type {
+    if depth >= TYPE_RECURSION_LIMIT {
+        panic!("Type recursion limit reached - types are too large")
+    }
+    depth += 1;
+    let recur = |typ: &Type| follow_bindings_from_depth(typ, depth);
+
+    match typ {
+        // We don't need to map the alias' generics since `recur` follows
+        // every binding in the type it expands to.
+        Type::Alias(def, args) => recur(&def.borrow().get_type(args)),
+        Type::TypeVariable(var) | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
+            if let TypeBinding::Bound(binding) = var.binding() {
+                return recur(binding);
+            }
+            typ.clone()
+        }
+        // Expect that this function should only be called on instantiated types
+        Type::Forall(..) => unreachable!(),
+        Type::DataType(..) | structural_type!() => typ.map_children(recur),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A substitution that maps a type variable which is already bound would be silently ignored
+    /// for that variable, so debug builds reject it.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "also has a replacement in the substitution")]
+    fn substituting_a_bound_type_variable_panics() {
+        let type_var = TypeVariable::unbound(TypeVariableId(0), Kind::Normal);
+        type_var.bind(Type::FieldElement);
+
+        let mut bindings = TypeBindings::default();
+        bindings.insert(type_var.id(), (type_var.clone(), Kind::Normal, Type::Bool));
+
+        Type::TypeVariable(type_var).substitute(&bindings);
+    }
+
+    /// Unifying `(n, bool)` with `(3, Field)` fails, so it must leave no binding behind. Binding
+    /// the numeric generic `n` to `3` unifies their kinds, and with `n`'s kind over an unbound
+    /// type variable that would bind it. Kinds are unified in the middle of the outer unification,
+    /// whose bindings are dropped when it fails, so kind unification must not commit anything.
+    /// A numeric kind's type is `Field` or an integer type, so a numeric kind that would need a
+    /// binding is rejected.
+    #[test]
+    #[should_panic(expected = "unifying numeric kinds needs no type bindings")]
+    fn failed_unification_leaves_no_numeric_kind_binding() {
+        let kind_type = TypeVariable::unbound(TypeVariableId(0), Kind::Normal);
+        let kind = Kind::numeric(Type::TypeVariable(kind_type));
+        let n = Type::TypeVariable(TypeVariable::unbound(TypeVariableId(1), kind));
+
+        let lhs = Type::Tuple(vec![n, Type::Bool]);
+        let rhs = Type::Tuple(vec![Type::constant_u32(3), Type::FieldElement]);
+        let _ = lhs.unify(&rhs);
+    }
+
+    /// `Type::eq` unwraps a `CheckedCast` and compares its `to` type, so any type that is equal to
+    /// a `CheckedCast` must also hash the same as it. Monomorphization keys its function cache on
+    /// `Type`, so a mismatch here silently duplicates instantiations.
+    #[test]
+    fn checked_cast_hashes_as_its_target_type() {
+        fn hash_of(typ: &Type) -> u64 {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+
+            let mut hasher = DefaultHasher::new();
+            typ.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        fn checked_cast(typ: Type) -> Type {
+            Type::CheckedCast { from: Box::new(typ.clone()), to: Box::new(typ) }
+        }
+
+        let type_variable =
+            Type::TypeVariable(TypeVariable::unbound(TypeVariableId(0), Kind::u32()));
+
+        for typ in [Type::FieldElement, Type::constant_u32(3), type_variable] {
+            let cast = checked_cast(typ.clone());
+            assert_eq!(typ, cast);
+            assert_eq!(hash_of(&typ), hash_of(&cast), "{typ:?} and {cast:?} hash differently");
+
+            // A `CheckedCast` produced by an arithmetic-generic solve can wrap another one.
+            let nested = checked_cast(cast);
+            assert_eq!(typ, nested);
+            assert_eq!(hash_of(&typ), hash_of(&nested), "{typ:?} and {nested:?} hash differently");
+        }
+    }
+
+    /// `follow_bindings_shallow` stops only at a type that stands for no other type: never at a
+    /// bound type variable or named generic, and never at an alias. `bind_function_type` relies on
+    /// this: it treats a type variable it gets back as unbound and binds it.
+    #[test]
+    fn follow_bindings_shallow_stops_only_at_a_type_standing_for_no_other() {
+        fn alias_of(typ: Type) -> Type {
+            let mut modules = noirc_arena::Arena::default();
+            let module_id = ModuleId {
+                krate: crate::graph::CrateId::Root(0),
+                local_id: crate::hir::def_map::LocalModuleId::new(modules.insert(())),
+            };
+            let name = Ident::new("Alias".to_string(), Location::dummy());
+            let alias = TypeAlias::new(
+                TypeAliasId(0),
+                name,
+                Location::dummy(),
+                typ,
+                Vec::new(),
+                ItemVisibility::Public,
+                false,
+                module_id,
+            );
+            Type::Alias(Shared::new(alias), Vec::new())
+        }
+
+        fn stops_at_a_type_standing_for_no_other(typ: &Type) -> bool {
+            match typ {
+                Type::TypeVariable(var)
+                | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
+                    var.binding().is_unbound()
+                }
+                Type::Alias(..) => false,
+                _ => true,
+            }
+        }
+
+        let unbound = TypeVariable::unbound(TypeVariableId(0), Kind::Normal);
+        let named = |var: TypeVariable| {
+            Type::NamedGeneric(NamedGeneric::new(
+                var,
+                false,
+                &Arc::new("T".to_string()),
+                None,
+                None,
+            ))
+        };
+        let bound = |id, typ| Type::TypeVariable(TypeVariable::bound(TypeVariableId(id), typ));
+
+        let chains = [
+            Type::TypeVariable(unbound.clone()),
+            bound(1, Type::FieldElement),
+            bound(2, bound(3, Type::TypeVariable(unbound.clone()))),
+            named(TypeVariable::bound(TypeVariableId(4), Type::Bool)),
+            alias_of(bound(5, Type::FieldElement)),
+            bound(6, alias_of(named(TypeVariable::bound(TypeVariableId(7), Type::Unit)))),
+            bound(8, alias_of(Type::TypeVariable(unbound))),
+        ];
+        for typ in chains {
+            let followed = typ.follow_bindings_shallow();
+            assert!(
+                stops_at_a_type_standing_for_no_other(&followed),
+                "follow_bindings_shallow stopped at {followed:?} for {typ:?}"
+            );
+        }
+    }
+
+    /// A bound type variable is equal to the type it is bound to, so it must hash the same as that
+    /// type, for the same reason as `checked_cast_hashes_as_its_target_type`.
+    #[test]
+    fn bound_type_variable_hashes_as_its_binding() {
+        fn hash_of(typ: &Type) -> u64 {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+
+            let mut hasher = DefaultHasher::new();
+            typ.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let unbound = Type::TypeVariable(TypeVariable::unbound(TypeVariableId(0), Kind::Normal));
+        for typ in [Type::FieldElement, Type::constant_u32(3), Type::Vector(Box::new(unbound))] {
+            let bound = Type::TypeVariable(TypeVariable::bound(TypeVariableId(1), typ.clone()));
+            assert_eq!(typ, bound);
+            assert_eq!(hash_of(&typ), hash_of(&bound), "{typ:?} and {bound:?} hash differently");
+        }
+    }
+
     /// Creates a tuple type nested to the specified depth.
     /// For example, depth 3 creates: (((Field,),),)
+    /// `any_child`, `for_each_child_mut` and `map_children` each spell out the children of every
+    /// variant, so they must agree on which types those are and in which order.
+    #[test]
+    fn child_helpers_agree_on_children() {
+        let var = Type::TypeVariable(TypeVariable::unbound(TypeVariableId(0), Kind::Normal));
+        let numbered = Type::constant_u32;
+        let types = [
+            Type::FieldElement,
+            var,
+            Type::Array(Box::new(numbered(0)), Box::new(numbered(1))),
+            Type::Vector(Box::new(numbered(0))),
+            Type::String(Box::new(numbered(0))),
+            Type::FmtString(Box::new(numbered(0)), Box::new(numbered(1))),
+            Type::Tuple(vec![numbered(0), numbered(1), numbered(2)]),
+            Type::Function(
+                vec![numbered(0), numbered(1)],
+                Box::new(numbered(2)),
+                Box::new(numbered(3)),
+                false,
+            ),
+            Type::Reference(Box::new(numbered(0)), true),
+            Type::CheckedCast { from: Box::new(numbered(0)), to: Box::new(numbered(1)) },
+            Type::InfixExpr(
+                Box::new(numbered(0)),
+                BinaryTypeOperator::Addition,
+                Box::new(numbered(1)),
+                false,
+            ),
+            Type::Forall(GenericTypeVars::default(), Box::new(numbered(0))),
+        ];
+
+        for typ in types {
+            let mut children = Vec::new();
+            typ.for_each_child(|child| children.push(child.clone()));
+
+            let mut mut_children = Vec::new();
+            typ.clone().for_each_child_mut(|child| mut_children.push(child.clone()));
+            assert_eq!(children, mut_children, "for_each_child_mut disagrees on {typ:?}");
+
+            let mut mapped_children = Vec::new();
+            let mapped = typ.map_children(|child| {
+                mapped_children.push(child.clone());
+                child.clone()
+            });
+            assert_eq!(children, mapped_children, "map_children disagrees on {typ:?}");
+            assert_eq!(mapped, typ, "map_children with the identity changed {typ:?}");
+
+            assert_eq!(typ.any_child(|_| true), !children.is_empty());
+        }
+    }
+
     fn create_nested_tuple(depth: usize) -> Type {
         let mut typ = Type::FieldElement;
         for _ in 0..depth {
@@ -3874,5 +3883,185 @@ mod tests {
         // Depth 100 hits the limit
         let typ = create_nested_array(TYPE_RECURSION_LIMIT as usize);
         let _ = typ.follow_bindings();
+    }
+
+    #[test]
+    fn implicit_named_generics_with_the_same_name_are_distinct() {
+        // The name of an implicit named generic is a diagnostic label: `where T: a::Tr, T: b::Tr`
+        // gives both of the associated constants it desugars the name `<T as Tr>::N`. They are
+        // separate unknowns, and equality (and so hashing) must go by type variable instead,
+        // or the arithmetic simplifier cancels one against the other.
+        let name = Arc::new("N".to_owned());
+        let as_trait = Some(("T", "Tr"));
+        let associated_constant = TypeVariableId(0);
+
+        let make = |id| {
+            TypeVariable::unbound(TypeVariableId(id), Kind::u32()).into_implicit_named_generic(
+                &name,
+                as_trait,
+                associated_constant,
+            )
+        };
+        let first = make(1);
+        let second = make(2);
+
+        assert_eq!(first.to_string(), second.to_string());
+        assert_ne!(first, second);
+        assert_eq!(first, make(1));
+
+        let mut map = HashMap::default();
+        map.insert(first, "a::Tr");
+        map.insert(second, "b::Tr");
+        assert_eq!(map.len(), 2);
+    }
+
+    fn unbound_var(id: usize, kind: Kind) -> Type {
+        Type::TypeVariable(TypeVariable::unbound(TypeVariableId(id), kind))
+    }
+
+    /// Unifying `(b, c, a)` with `(a, b, c)` makes `a`, `b` and `c` the same type, whichever side
+    /// the rotation is on.
+    #[test_case::test_case(Kind::Normal, false ; "normal")]
+    #[test_case::test_case(Kind::Normal, true ; "normal_mirrored")]
+    #[test_case::test_case(Kind::IntegerOrField, false ; "integer_or_field")]
+    #[test_case::test_case(Kind::IntegerOrField, true ; "integer_or_field_mirrored")]
+    fn unifying_type_variables_in_rotation_makes_them_one_type(kind: Kind, mirrored: bool) {
+        let [a, b, c] = [0, 1, 2].map(|id| unbound_var(id, kind.clone()));
+        let rotated = Type::Tuple(vec![b.clone(), c.clone(), a.clone()]);
+        let in_order = Type::Tuple(vec![a.clone(), b.clone(), c.clone()]);
+        let (lhs, rhs) = if mirrored { (in_order, rotated) } else { (rotated, in_order) };
+
+        assert!(lhs.unify(&rhs).is_ok(), "{lhs:?} does not unify with {rhs:?}");
+
+        assert!(a.unify(&Type::FieldElement).is_ok());
+        assert_eq!(b.follow_bindings(), Type::FieldElement);
+        assert_eq!(c.follow_bindings(), Type::FieldElement);
+    }
+
+    /// Unifying `(p, q, t)` with `(q, r, p)` makes `p`, `q`, `r` and the numeric `t` one type, so
+    /// `q` and `r` cannot afterwards be given different types.
+    #[test_case::test_case(false ; "in_order")]
+    #[test_case::test_case(true ; "mirrored")]
+    fn unifying_a_rotation_with_a_numeric_variable_keeps_every_equality(mirrored: bool) {
+        let [p, q, r] = [0, 1, 2].map(|id| unbound_var(id, Kind::Normal));
+        let t = unbound_var(3, Kind::IntegerOrField);
+        let lhs = Type::Tuple(vec![p.clone(), q.clone(), t]);
+        let rhs = Type::Tuple(vec![q.clone(), r.clone(), p]);
+        let (lhs, rhs) = if mirrored { (rhs, lhs) } else { (lhs, rhs) };
+
+        assert!(lhs.unify(&rhs).is_ok(), "{lhs:?} does not unify with {rhs:?}");
+
+        let u8 = Type::Integer(Signedness::Unsigned, IntegerBitSize::Eight);
+        assert!(r.unify(&u8).is_ok());
+        assert_eq!(q.follow_bindings(), u8);
+        assert!(q.unify(&Type::FieldElement).is_err());
+    }
+
+    /// `substitute_and_follow_bindings` is `substitute` followed by `follow_bindings`, done in
+    /// one walk, and `substituted_contains_unbound_type_variable` is `substitute` followed by
+    /// `contains_unbound_type_variable`. The cases are the ones where the order of the two steps
+    /// matters.
+    #[test]
+    fn substitute_and_follow_bindings_matches_substitute_then_follow_bindings() {
+        fn var(id: usize) -> TypeVariable {
+            TypeVariable::unbound(TypeVariableId(id), Kind::Normal)
+        }
+        fn generic(type_var: TypeVariable) -> Type {
+            Type::NamedGeneric(NamedGeneric::new(
+                type_var,
+                false,
+                &Arc::new("T".into()),
+                None,
+                None,
+            ))
+        }
+        fn alias_of(typ: Type) -> Type {
+            let mut modules = noirc_arena::Arena::default();
+            let module_id = ModuleId {
+                krate: crate::graph::CrateId::Root(0),
+                local_id: crate::hir::def_map::LocalModuleId::new(modules.insert(())),
+            };
+            let name = Ident::new("Alias".to_string(), Location::dummy());
+            let alias = TypeAlias::new(
+                TypeAliasId(0),
+                name,
+                Location::dummy(),
+                typ,
+                Vec::new(),
+                ItemVisibility::Public,
+                false,
+                module_id,
+            );
+            Type::Alias(Shared::new(alias), Vec::new())
+        }
+
+        // `g` and `h` are replaced by the substitution, `free` is not.
+        let g = var(0);
+        let h = var(1);
+        let free = Type::TypeVariable(var(2));
+        // `bound_to_g` is bound to a type that mentions `g`.
+        let bound_to_g = var(3);
+        bound_to_g.bind(Type::Array(
+            Box::new(Type::TypeVariable(g.clone())),
+            Box::new(Type::constant_u32(2)),
+        ));
+        // `bound_to_field` is a replacement that is itself a bound type variable.
+        let bound_to_field = var(4);
+        bound_to_field.bind(Type::FieldElement);
+
+        let mut bindings = TypeBindings::default();
+        // A replacement is used as it is: the `h` inside `g`'s replacement stays.
+        let g_replacement =
+            Type::Tuple(vec![Type::TypeVariable(h.clone()), Type::TypeVariable(bound_to_field)]);
+        bindings.insert(g.id(), (g.clone(), Kind::Normal, g_replacement));
+        bindings.insert(h.id(), (h.clone(), Kind::Normal, Type::Bool));
+
+        let cases = [
+            Type::TypeVariable(g.clone()),
+            generic(g.clone()),
+            Type::TypeVariable(h.clone()),
+            generic(h.clone()),
+            generic(var(5)),
+            Type::Tuple(vec![Type::TypeVariable(h.clone()), generic(var(5))]),
+            free.clone(),
+            Type::TypeVariable(bound_to_g.clone()),
+            generic(bound_to_g.clone()),
+            Type::Vector(Box::new(Type::TypeVariable(bound_to_g.clone()))),
+            // An alias's aliased type is not substituted, only followed.
+            alias_of(Type::TypeVariable(g)),
+            alias_of(Type::TypeVariable(bound_to_g.clone())),
+            Type::Function(
+                vec![Type::TypeVariable(h.clone()), free],
+                Box::new(Type::TypeVariable(bound_to_g.clone())),
+                Box::new(Type::Unit),
+                false,
+            ),
+            Type::FieldElement,
+        ];
+
+        let mut with_unbound_type_variables = 0;
+        for typ in &cases {
+            for bindings in [&bindings, &TypeBindings::default()] {
+                let expected = typ.substitute(bindings).follow_bindings();
+                let actual = typ.substitute_and_follow_bindings(bindings);
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "for {typ:?}");
+
+                let expected = typ.substitute(bindings).contains_unbound_type_variable();
+                let actual = typ.substituted_contains_unbound_type_variable(bindings);
+                assert_eq!(actual, expected, "contains_unbound_type_variable for {typ:?}");
+                with_unbound_type_variables += usize::from(expected);
+            }
+        }
+        // Both answers occur, under the substitution and without it.
+        assert!(with_unbound_type_variables > 0);
+        assert!(with_unbound_type_variables < cases.len() * 2);
+
+        // `[g; 2]` under `bound_to_g` resolves to `[(h, Field); 2]`, not `[(bool, Field); 2]`.
+        let expected = Type::Array(
+            Box::new(Type::Tuple(vec![Type::TypeVariable(h), Type::FieldElement])),
+            Box::new(Type::constant_u32(2)),
+        );
+        let actual = Type::TypeVariable(bound_to_g).substitute_and_follow_bindings(&bindings);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     }
 }

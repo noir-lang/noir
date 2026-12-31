@@ -2,7 +2,7 @@
 name = "acvm_js"
 description = "Typescript wrapper around the ACVM allowing execution of ACIR code"
 # x-release-please-start-version
-version = "1.0.0-beta.23"
+version = "1.1.0"
 # x-release-please-end
 authors.workspace = true
 edition.workspace = true
@@ -37,9 +37,6 @@ const-str = "^1.0"
 getrandom = { workspace = true, features = ["wasm_js"] }
 getrandom_v2 = { package = "getrandom", version = "^0.2.0", features = ["js"] }
 getrandom_v4 = { package = "getrandom", version = "0.4.0-rc.0", features = ["wasm_js"] }
-
-[build-dependencies]
-build-data.workspace = true
 
 [target.'cfg(all(any(target_arch = "wasm32", target_arch = "wasm64"), target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test.workspace = true

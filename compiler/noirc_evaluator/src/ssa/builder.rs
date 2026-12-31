@@ -204,11 +204,6 @@ impl<'local> SsaBuilder<'local> {
         &self.ssa
     }
 
-    pub fn with_passed(mut self, passed: HashMap<String, usize>) -> Self {
-        self.passed = passed;
-        self
-    }
-
     pub fn with_skip_passes(mut self, skip_passes: Vec<String>) -> Self {
         self.skip_passes = skip_passes;
         self
@@ -230,16 +225,6 @@ impl<'local> SsaBuilder<'local> {
             self = self.try_run_pass(|ssa| pass.run(ssa), pass.msg, last)?;
         }
         Ok(self)
-    }
-
-    /// Runs the given SSA pass and prints the SSA afterward if `print_ssa_passes` is true.
-    #[allow(dead_code)]
-    fn run_pass<F>(mut self, pass: F, msg: &str) -> Self
-    where
-        F: FnOnce(Ssa) -> Ssa,
-    {
-        self.ssa = time(msg, self.print_codegen_timings, || pass(self.ssa));
-        self.print(msg)
     }
 
     /// The same as `run_pass` but for passes that may fail
@@ -303,16 +288,18 @@ impl<'local> SsaBuilder<'local> {
     }
 }
 
-// Helper to time SSA passes
+/// Helper to time SSA passes.
+///
+/// The clock is only read when `print_timings` is set: `std::time::Instant::now()` panics on
+/// `wasm32-unknown-unknown`, so the compiler must not touch it on the default path.
 pub(super) fn time<T>(name: &str, print_timings: bool, f: impl FnOnce() -> T) -> T {
-    let start_time = chrono::Utc::now().time();
-    let result = f();
-
-    if print_timings {
-        let end_time = chrono::Utc::now().time();
-        println_to_stdout!("{name}: {} ms", (end_time - start_time).num_milliseconds());
+    if !print_timings {
+        return f();
     }
 
+    let start_time = std::time::Instant::now();
+    let result = f();
+    println_to_stdout!("{name}: {} ms", start_time.elapsed().as_millis());
     result
 }
 

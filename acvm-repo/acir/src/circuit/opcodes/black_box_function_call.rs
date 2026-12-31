@@ -68,6 +68,17 @@ pub struct InvalidInputBitSize {
 /// it is not always efficient.
 /// Some proving systems, can implement several computations more efficiently using
 /// techniques such as custom gates and lookup tables.
+///
+/// # Predicates
+///
+/// `EcdsaSecp256k1`, `EcdsaSecp256r1`, `MultiScalarMul`, `EmbeddedCurveAdd` and
+/// `RecursiveAggregation` take a boolean `predicate`. When it is false the call is
+/// disabled: it puts no constraint on its inputs, ECDSA verification outputs `1` and
+/// the embedded curve operations output the point `(0, 0)`.
+///
+/// A predicate is either a witness or the constant `1`. A call must not be emitted with
+/// the constant predicate `0`, which backends may reject: a call which is statically
+/// disabled is resolved by the ACIR producer, which assigns its outputs directly.
 #[derive(Clone, PartialEq, Eq, Hash)]
 #[derive(Serialize, Deserialize, MsgpackTagged)]
 pub enum BlackBoxFuncCall<F> {
@@ -169,7 +180,9 @@ pub enum BlackBoxFuncCall<F> {
     ///       This is done to prevent malleability.
     ///       For more context regarding malleability you can reference BIP 0062.
     ///     - the hash of the message, as a vector of bytes
-    /// - output: 0 for failure and 1 for success
+    ///     - predicate: a witness or the constant 1, which disables the verification when
+    ///       false (see [Predicates](BlackBoxFuncCall#predicates))
+    /// - output: 0 for failure and 1 for success, or 1 if the predicate is false
     ///
     /// Expected backend behavior:
     /// - The backend MAY fail to prove this opcode if the public key is not on the secp256k1 curve.
@@ -227,10 +240,11 @@ pub enum BlackBoxFuncCall<F> {
     ///     - scalars `[s1_low, s1_high, s2_low, s2_high, ...]`. (witness, N)
     ///       For Barretenberg, they must both be less than 128 bits.
     ///       Barretenberg implementation of the blackbox also ensures that the scalars do not overflow the Grumpkin scalar field modulus.
-    ///    - predicate (witness) a boolean that disable the constraint when false
+    ///     - predicate: a witness or the constant 1, which disables the constraint when false
+    ///       (see [Predicates](BlackBoxFuncCall#predicates))
     /// - output:
     ///     - a tuple of `x` and `y` coordinates of output
-    ///       points computed as `s_low*P+s_high*2^{128}*P`
+    ///       points computed as `s_low*P+s_high*2^{128}*P`, or `(0, 0)` if the predicate is false
     ///
     /// Because the Grumpkin scalar field is bigger than the ACIR field, we
     /// provide 2 ACIR fields representing the low and high parts of the Grumpkin
@@ -261,6 +275,9 @@ pub enum BlackBoxFuncCall<F> {
     /// It also assumes neither point is the infinity point.
     ///
     /// The point at infinity is represented as `(0, 0)`.
+    ///
+    /// The `predicate` is a witness or the constant 1, which disables the addition when false.
+    /// The output is then `(0, 0)` (see [Predicates](BlackBoxFuncCall#predicates)).
     ///
     /// Coordinates of each point must be all witnesses or all constants.
     /// This is a backend requirement from Barretenberg.
@@ -332,7 +349,8 @@ pub enum BlackBoxFuncCall<F> {
         /// it expects the user to specify a proof type.
         #[tag(4)]
         proof_type: u32,
-        /// A predicate (true or false) to disable the recursive verification
+        /// A witness or the constant 1, which disables the recursive verification when false
+        /// (see [Predicates](BlackBoxFuncCall#predicates))
         #[tag(5)]
         predicate: FunctionInput<F>,
     },
@@ -372,6 +390,23 @@ pub enum BlackBoxFuncCall<F> {
         #[tag(2)]
         outputs: Box<[Witness; 8]>,
     },
+    /// Ciphers (encrypts) the provided plaintext using AES256 in CBC mode.
+    /// The input is not padded: callers pad it to a multiple of 16 bytes.
+    /// - inputs: byte array `[u8; N]`, with `N` a multiple of 16
+    /// - iv: initialization vector `[u8; 16]`
+    /// - key: user key `[u8; 32]`
+    /// - outputs: byte vector `[u8]` of length `N`
+    #[tag(14)]
+    AES256Encrypt {
+        #[tag(0)]
+        inputs: Vec<FunctionInput<F>>,
+        #[tag(1)]
+        iv: Box<[FunctionInput<F>; 16]>,
+        #[tag(2)]
+        key: Box<[FunctionInput<F>; 32]>,
+        #[tag(3)]
+        outputs: Vec<Witness>,
+    },
 }
 
 impl<F> BlackBoxFuncCall<F> {
@@ -391,6 +426,7 @@ impl<F> BlackBoxFuncCall<F> {
             BlackBoxFuncCall::RecursiveAggregation { .. } => BlackBoxFunc::RecursiveAggregation,
             BlackBoxFuncCall::Poseidon2Permutation { .. } => BlackBoxFunc::Poseidon2Permutation,
             BlackBoxFuncCall::Sha256Compression { .. } => BlackBoxFunc::Sha256Compression,
+            BlackBoxFuncCall::AES256Encrypt { .. } => BlackBoxFunc::AES256Encrypt,
         }
     }
 
@@ -417,6 +453,7 @@ impl<F> BlackBoxFuncCall<F> {
             BlackBoxFuncCall::Sha256Compression { outputs, .. } => outputs.to_vec(),
 
             BlackBoxFuncCall::AES128Encrypt { outputs, .. }
+            | BlackBoxFuncCall::AES256Encrypt { outputs, .. }
             | BlackBoxFuncCall::Poseidon2Permutation { outputs, .. } => outputs.clone(),
 
             BlackBoxFuncCall::AND { output, .. }
@@ -443,6 +480,9 @@ impl<F: Copy + AcirField> BlackBoxFuncCall<F> {
 
             BlackBoxFuncCall::Keccakf1600 { inputs, outputs: _ } => inputs.to_vec(),
             BlackBoxFuncCall::AES128Encrypt { inputs, iv, key, outputs: _ } => {
+                [inputs, iv.as_slice(), key.as_slice()].concat()
+            }
+            BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs: _ } => {
                 [inputs, iv.as_slice(), key.as_slice()].concat()
             }
             BlackBoxFuncCall::Sha256Compression { inputs, hash_values, outputs: _ } => {
@@ -514,6 +554,7 @@ impl<F: Copy + AcirField> BlackBoxFuncCall<F> {
     pub fn get_predicate(&self) -> Option<Witness> {
         let predicate = match self {
             BlackBoxFuncCall::AES128Encrypt { .. }
+            | BlackBoxFuncCall::AES256Encrypt { .. }
             | BlackBoxFuncCall::AND { .. }
             | BlackBoxFuncCall::XOR { .. }
             | BlackBoxFuncCall::RANGE { .. }
@@ -539,6 +580,13 @@ impl<F: std::fmt::Display + Copy> std::fmt::Display for BlackBoxFuncCall<F> {
 
         match self {
             BlackBoxFuncCall::AES128Encrypt { inputs, iv, key, outputs } => {
+                let inputs = slice_to_string(inputs);
+                let iv = slice_to_string(&iv.to_vec());
+                let key = slice_to_string(&key.to_vec());
+                let outputs = slice_to_string(outputs);
+                write!(f, "inputs: {inputs}, iv: {iv}, key: {key}, outputs: {outputs}")?;
+            }
+            BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs } => {
                 let inputs = slice_to_string(inputs);
                 let iv = slice_to_string(&iv.to_vec());
                 let key = slice_to_string(&key.to_vec());
@@ -746,6 +794,21 @@ mod arb {
                         outputs: outputs.to_vec(),
                     });
 
+            let case_aes256_encrypt = (
+                input_arr_16.clone(),
+                input_arr_16.clone(),
+                input_arr_32.clone(),
+                any::<Box<[Witness; 16]>>(),
+            )
+                .prop_map(|(inputs, iv, key, outputs)| {
+                    BlackBoxFuncCall::AES256Encrypt {
+                        inputs: inputs.to_vec(),
+                        iv,
+                        key,
+                        outputs: outputs.to_vec(),
+                    }
+                });
+
             let case_and = (input_arr_3.clone(), input_arr_8.clone(), witness.clone()).prop_map(
                 |(lhs, rhs, output)| BlackBoxFuncCall::AND {
                     lhs: lhs[0],
@@ -900,6 +963,7 @@ mod arb {
                 case_recursive_aggregation,
                 case_poseidon2_permutation,
                 case_sha256_compression,
+                case_aes256_encrypt,
             ]
             .boxed()
         }

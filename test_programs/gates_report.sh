@@ -16,6 +16,7 @@ excluded_dirs=(
     # For circuits which use #[fold]: circuit_buf_to_acir_format: expected single function in ACIR program
     "fold_2_to_17"
     "fold_after_inlined_calls"
+    "fold_array_ownership"
     "fold_basic"
     "fold_basic_nested_call"
     "fold_call_witness_condition"
@@ -23,8 +24,16 @@ excluded_dirs=(
     "fold_distinct_return"
     "fold_fibonacci"
     "fold_numeric_generic_poseidon"
+    "fold_out_of_order_calls"
+    "fold_unreachable_call"
     "regression_7143"
     "regression_7612"
+    # The pinned `bb` does not yet support the AES256Encrypt black box function.
+    "aes128_and_aes256"
+    "aes256_constant_key"
+    "aes256_encrypt"
+    "aes256_in_inactive_branch"
+    "aes256_multiple_blocks"
 )
 
 current_dir=$(pwd)

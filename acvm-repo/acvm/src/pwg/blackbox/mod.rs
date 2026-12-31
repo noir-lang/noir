@@ -6,10 +6,16 @@ use acir::{
 use acvm_blackbox_solver::{blake2s, blake3, keccakf1600};
 use itertools::Itertools;
 
-use self::{aes128::solve_aes128_encryption_opcode, hash::solve_poseidon2_permutation_opcode};
+use self::{
+    aes128::{solve_aes128_encryption_opcode, solve_aes256_encryption_opcode},
+    hash::solve_poseidon2_permutation_opcode,
+};
 
 use super::{OpcodeNotSolvable, OpcodeResolutionError, insert_value};
-use crate::{BlackBoxFunctionSolver, pwg::input_to_value};
+use crate::{
+    BlackBoxFunctionSolver,
+    pwg::{check_bit_size, input_to_value},
+};
 
 pub(crate) mod aes128;
 pub(crate) mod embedded_curve_ops;
@@ -24,7 +30,7 @@ use embedded_curve_ops::{embedded_curve_add, multi_scalar_mul};
 use hash::{solve_generic_256_hash_opcode, solve_sha_256_permutation_opcode};
 use logic::{and, xor};
 pub(crate) use range::solve_range_opcode;
-use signature::ecdsa::{secp256k1_prehashed, secp256r1_prehashed};
+use signature::ecdsa::execute_ecdsa;
 
 /// Check if all of the inputs to the function have assignments
 ///
@@ -81,6 +87,9 @@ pub(crate) fn solve<F: AcirField>(
         BlackBoxFuncCall::AES128Encrypt { inputs, iv, key, outputs } => {
             solve_aes128_encryption_opcode(initial_witness, inputs, iv, key, outputs)
         }
+        BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs } => {
+            solve_aes256_encryption_opcode(initial_witness, inputs, iv, key, outputs)
+        }
         BlackBoxFuncCall::AND { lhs, rhs, num_bits, output } => {
             and(initial_witness, lhs, rhs, *num_bits, output)
         }
@@ -102,8 +111,10 @@ pub(crate) fn solve<F: AcirField>(
             let mut state = [0; 25];
             for (it, input) in state.iter_mut().zip_eq(inputs.as_ref()) {
                 let witness_assignment = input_to_value(initial_witness, *input)?;
-                let lane = witness_assignment.try_to_u64();
-                *it = lane.unwrap();
+                check_bit_size(witness_assignment, 64)?;
+                *it = witness_assignment
+                    .try_to_u64()
+                    .expect("value was just checked to fit in 64 bits");
             }
             let output_state = keccakf1600(state)?;
             for (output_witness, value) in outputs.iter().zip_eq(output_state) {
@@ -115,34 +126,29 @@ pub(crate) fn solve<F: AcirField>(
             public_key_x,
             public_key_y,
             signature,
-            hashed_message: message,
+            hashed_message,
             output,
             predicate,
-        } => secp256k1_prehashed(
-            initial_witness,
+        }
+        | BlackBoxFuncCall::EcdsaSecp256r1 {
             public_key_x,
             public_key_y,
             signature,
-            message.as_ref(),
-            predicate,
-            *output,
-        ),
-        BlackBoxFuncCall::EcdsaSecp256r1 {
-            public_key_x,
-            public_key_y,
-            signature,
-            hashed_message: message,
+            hashed_message,
             output,
             predicate,
-        } => secp256r1_prehashed(
-            initial_witness,
-            public_key_x,
-            public_key_y,
-            signature,
-            message.as_ref(),
-            predicate,
-            *output,
-        ),
+        } => {
+            let is_valid = execute_ecdsa(
+                initial_witness,
+                public_key_x,
+                public_key_y,
+                signature,
+                hashed_message.as_ref(),
+                predicate,
+                matches!(bb_func, BlackBoxFuncCall::EcdsaSecp256k1 { .. }),
+            )?;
+            insert_value(output, F::from(is_valid), initial_witness)
+        }
         BlackBoxFuncCall::MultiScalarMul { points, scalars, outputs, predicate } => {
             multi_scalar_mul(backend, initial_witness, points, scalars, *predicate, *outputs)
         }

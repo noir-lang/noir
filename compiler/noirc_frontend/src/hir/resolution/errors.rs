@@ -113,6 +113,8 @@ pub enum ResolverError {
     DependencyCycle { location: Location, item: String, cycle: String },
     #[error("break/continue are only allowed in unconstrained functions")]
     JumpInConstrainedFn { is_break: bool, location: Location },
+    #[error("break/continue are not allowed in assertion messages")]
+    ControlFlowInAssertionMessage { location: Location },
     #[error("`loop` is only allowed in unconstrained functions")]
     LoopInConstrainedFn { location: Location },
     #[error("`loop` must have at least one `break` in it")]
@@ -131,8 +133,6 @@ pub enum ResolverError {
     },
     #[error("Global failed to evaluate")]
     UnevaluatedGlobalType { location: Location },
-    #[error("Globals used in a type position must be non-negative")]
-    NegativeGlobalType { location: Location, global_value: Value },
     #[error("Globals used in a type position must be integers")]
     NonIntegralGlobalType { location: Location, global_value: Value },
     #[error("Global value `{global_value}` does not fit its types's range")]
@@ -216,10 +216,6 @@ pub enum ResolverError {
     #[error("expected numeric expressions, got {typ}")]
     ExpectedNumericExpression { typ: String, location: Location },
     #[error(
-        "Indexing an array or vector with a type other than `u32` is deprecated and will soon be an error"
-    )]
-    NonU32Index { location: Location },
-    #[error(
         "The type parameter `{ident}` is not constrained by the impl trait, self type, or predicates"
     )]
     UnconstrainedTypeParameter { ident: Ident },
@@ -297,6 +293,7 @@ impl ResolverError {
             | ResolverError::NonAbiTypeInAbiGlobal { location, .. }
             | ResolverError::DependencyCycle { location, .. }
             | ResolverError::JumpInConstrainedFn { location, .. }
+            | ResolverError::ControlFlowInAssertionMessage { location }
             | ResolverError::LoopInConstrainedFn { location }
             | ResolverError::LoopWithoutBreak { location }
             | ResolverError::WhileInConstrainedFn { location }
@@ -304,7 +301,6 @@ impl ResolverError {
             | ResolverError::MutableGlobal { location }
             | ResolverError::UnspecifiedGlobalType { pattern_location: location, .. }
             | ResolverError::UnevaluatedGlobalType { location }
-            | ResolverError::NegativeGlobalType { location, .. }
             | ResolverError::NonIntegralGlobalType { location, .. }
             | ResolverError::GlobalDoesNotFitItsType { location, .. }
             | ResolverError::SelfReferentialType { location }
@@ -331,8 +327,7 @@ impl ResolverError {
             | ResolverError::VariableAlreadyDefinedInPattern { new_location: location, .. }
             | ResolverError::ExpectedNumericExpression { location, .. }
             | ResolverError::InvalidNumericAliasExpression { location } => *location,
-            ResolverError::NonU32Index { location }
-            | ResolverError::NoPredicatesAttributeOnUnconstrained { location, .. }
+            ResolverError::NoPredicatesAttributeOnUnconstrained { location, .. }
             | ResolverError::NoPredicatesAttributeOnEntryPoint { location, .. }
             | ResolverError::FoldAttributeOnUnconstrained { location, .. }
             | ResolverError::InlineNeverAttributeOnConstrained { location, .. }
@@ -689,6 +684,13 @@ impl<'a> From<&'a ResolverError> for Diagnostic {
                     *location,
                 )
             },
+            ResolverError::ControlFlowInAssertionMessage { location } => {
+                Diagnostic::simple_error(
+                    "break/continue are not allowed in assertion messages".into(),
+                    "Assertion messages cannot change control flow".into(),
+                    *location,
+                )
+            }
             ResolverError::LoopInConstrainedFn { location } => {
                 Diagnostic::simple_error(
                     "`loop` is only allowed in unconstrained functions".into(),
@@ -738,13 +740,6 @@ impl<'a> From<&'a ResolverError> for Diagnostic {
                 Diagnostic::simple_error(
                     "Global failed to evaluate".to_string(),
                     String::new(),
-                    *location,
-                )
-            }
-            ResolverError::NegativeGlobalType { location, global_value } => {
-                Diagnostic::simple_error(
-                    "Globals used in a type position must be non-negative".to_string(),
-                    format!("But found value `{global_value:?}`"),
                     *location,
                 )
             }
@@ -994,13 +989,6 @@ impl<'a> From<&'a ResolverError> for Diagnostic {
             ResolverError::ExpectedNumericExpression { typ, location } => {
                 Diagnostic::simple_error(
                     format!("Expected a numeric expression, but got `{typ}`"),
-                    String::new(),
-                    *location,
-                )
-            },
-            ResolverError::NonU32Index { location } => {
-                Diagnostic::simple_warning(
-                    "Indexing an array or vector with a type other than `u32` is deprecated and will soon be an error".to_string(),
                     String::new(),
                     *location,
                 )

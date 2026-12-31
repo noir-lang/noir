@@ -64,6 +64,14 @@ impl ReservedRegisters {
     /// The stack should start after the reserved registers.
     const NUM_RESERVED_REGISTERS: usize = 3;
 
+    /// Number of scratch slots the register-spilling machinery reserves as fixed transient
+    /// registers: [`Self::spill_scratch`] (`@3`/`@4`) plus [`Self::spill_conditional_value`] (`@5`).
+    ///
+    /// Unlike procedure scratch, these are hardcoded `Direct` addresses that bypass the
+    /// [`ScratchSpace`] allocator's bounds check, so a function that spills is only sound when the
+    /// configured `max_scratch_space` is at least this many slots.
+    pub(crate) const NUM_SPILL_SCRATCH_SLOTS: usize = 3;
+
     /// Returns the length of the reserved registers
     pub(crate) fn len() -> usize {
         Self::NUM_RESERVED_REGISTERS
@@ -107,7 +115,7 @@ impl ReservedRegisters {
     /// [`Self::spill_scratch`] so the address-materialization scratch registers
     /// can be reused by the inner load/store without clobbering the value.
     pub(crate) fn spill_conditional_value() -> MemoryAddress {
-        MemoryAddress::direct(assert_u32(ScratchSpace::start() + 2))
+        MemoryAddress::direct(assert_u32(ScratchSpace::start() + Self::NUM_SPILL_SCRATCH_SLOTS - 1))
     }
 }
 
@@ -440,6 +448,30 @@ pub(crate) mod tests {
     use super::procedures::compile_procedure;
     use super::registers::Stack;
     use super::{BrilligOpcode, ReservedRegisters};
+
+    #[test]
+    fn spill_scratch_slots_are_distinct_and_in_scratch_space() {
+        use super::registers::ScratchSpace;
+
+        let (address_lo, address_hi) = ReservedRegisters::spill_scratch();
+        let conditional_value = ReservedRegisters::spill_conditional_value();
+        let slots = [address_lo, address_hi, conditional_value];
+
+        // Pairwise distinct: the conditional-store value in `@5` is held across a load/store whose
+        // address computation reuses `@3`/`@4`, so any overlap would clobber it mid-sequence.
+        for i in 0..slots.len() {
+            for j in (i + 1)..slots.len() {
+                assert_ne!(slots[i], slots[j], "spill scratch slots must be disjoint");
+            }
+        }
+
+        // Each is a `Direct` address inside the scratch region (past the reserved registers).
+        let scratch_start = ScratchSpace::start();
+        for slot in slots {
+            let index = slot.unwrap_direct() as usize;
+            assert!(index >= scratch_start, "spill slot {slot} is not in the scratch region");
+        }
+    }
 
     pub(crate) struct DummyBlackBoxSolver;
 
@@ -1109,5 +1141,194 @@ pub(crate) mod tests {
             VMStatus::Finished { return_data_offset: 0, return_data_size: 0 },
             "VM should finish successfully; v0 and v1 should be swapped after one iteration"
         );
+    }
+
+    mod fallthrough {
+        use acvm::FieldElement;
+        use acvm::acir::brillig::{MemoryAddress, Opcode as BrilligOpcode};
+        use noirc_errors::call_stack::CallStackId;
+
+        use crate::brillig::brillig_ir::BrilligContext;
+        use crate::brillig::brillig_ir::artifact::{GeneratedBrillig, Label};
+        use crate::brillig::brillig_ir::registers::Stack;
+        use crate::ssa::ir::{basic_block::BasicBlockId, function::FunctionId};
+
+        use super::create_context;
+
+        fn block_label(block: u32) -> Label {
+            Label::block(FunctionId::test_new(0), BasicBlockId::test_new(block))
+        }
+
+        fn finish(context: BrilligContext<FieldElement, Stack>) -> GeneratedBrillig<FieldElement> {
+            context.into_artifact().finish()
+        }
+
+        fn mov() -> (MemoryAddress, MemoryAddress) {
+            (MemoryAddress::relative(1), MemoryAddress::relative(2))
+        }
+
+        #[test]
+        fn jump_to_the_next_context_is_removed() {
+            let mut context = create_context(FunctionId::test_new(0));
+            let (destination, source) = mov();
+            context.mov_instruction(destination, source);
+            context.jump_instruction(block_label(1));
+            context.enter_context(block_label(1));
+            context.stop_instruction(acvm::acir::brillig::HeapVector {
+                pointer: MemoryAddress::relative(0),
+                size: MemoryAddress::relative(0),
+            });
+
+            let byte_code = finish(context).byte_code;
+            assert!(
+                !byte_code.iter().any(|opcode| matches!(opcode, BrilligOpcode::Jump { .. })),
+                "a jump to the context entered right after it should be removed: {byte_code:?}"
+            );
+            assert_eq!(byte_code.len(), 2, "{byte_code:?}");
+        }
+
+        #[test]
+        fn jump_to_another_context_is_kept() {
+            let mut context = create_context(FunctionId::test_new(0));
+            let (destination, source) = mov();
+            context.jump_instruction(block_label(2));
+            context.enter_context(block_label(1));
+            context.mov_instruction(destination, source);
+            context.enter_context(block_label(2));
+            context.mov_instruction(destination, source);
+
+            let byte_code = finish(context).byte_code;
+            assert_eq!(
+                byte_code.first(),
+                Some(&BrilligOpcode::Jump { location: 2 }),
+                "{byte_code:?}"
+            );
+            assert_eq!(byte_code.len(), 3, "{byte_code:?}");
+        }
+
+        #[test]
+        fn jump_followed_by_other_opcodes_is_kept() {
+            let mut context = create_context(FunctionId::test_new(0));
+            let (destination, source) = mov();
+            context.jump_instruction(block_label(1));
+            context.mov_instruction(destination, source);
+            context.enter_context(block_label(1));
+            context.mov_instruction(destination, source);
+
+            let byte_code = finish(context).byte_code;
+            assert_eq!(
+                byte_code.first(),
+                Some(&BrilligOpcode::Jump { location: 2 }),
+                "{byte_code:?}"
+            );
+            assert_eq!(byte_code.len(), 3, "{byte_code:?}");
+        }
+
+        #[test]
+        fn conditional_jump_to_the_next_context_is_removed() {
+            let mut context = create_context(FunctionId::test_new(0));
+            let (destination, source) = mov();
+            context.jump_if_instruction(destination, block_label(1));
+            context.enter_context(block_label(1));
+            context.mov_instruction(destination, source);
+
+            let byte_code = finish(context).byte_code;
+            assert_eq!(
+                byte_code,
+                vec![BrilligOpcode::Mov { destination, source }],
+                "a conditional jump to the next opcode goes there either way"
+            );
+        }
+
+        /// `b0` branches to `b1` or `b3`; `b1` and `b2` only jump onwards, so they emit nothing
+        /// and both of `b0`'s jumps end up targeting the next opcode.
+        #[test]
+        fn jumps_over_empty_contexts_are_removed() {
+            let mut context = create_context(FunctionId::test_new(0));
+            let (destination, source) = mov();
+            context.jump_if_instruction(destination, block_label(1));
+            context.jump_instruction(block_label(3));
+            context.enter_context(block_label(1));
+            context.jump_instruction(block_label(2));
+            context.enter_context(block_label(2));
+            context.jump_instruction(block_label(3));
+            context.enter_context(block_label(3));
+            context.mov_instruction(destination, source);
+
+            let byte_code = finish(context).byte_code;
+            assert_eq!(
+                byte_code,
+                vec![BrilligOpcode::Mov { destination, source }],
+                "every jump targets the next opcode once the empty contexts are skipped"
+            );
+        }
+
+        /// A label placed after a removed jump marks the next opcode, which is then at the
+        /// jump's position: a later jump to it must not skip the next context's first opcode.
+        #[test]
+        fn labels_placed_after_a_removed_jump_move_with_it() {
+            let mut context = create_context(FunctionId::test_new(0));
+            let (destination, source) = mov();
+            let other = MemoryAddress::relative(3);
+            context.mov_instruction(other, source);
+            context.jump_instruction(block_label(2));
+            context.enter_context(block_label(1));
+            context.jump_instruction(block_label(2));
+            context.enter_context(block_label(2));
+            context.mov_instruction(destination, source);
+            context.jump_if_instruction(destination, block_label(1));
+            context.enter_context(block_label(3));
+            context.mov_instruction(destination, source);
+
+            let byte_code = finish(context).byte_code;
+            assert_eq!(
+                byte_code,
+                vec![
+                    BrilligOpcode::Mov { destination: other, source },
+                    BrilligOpcode::Mov { destination, source },
+                    BrilligOpcode::JumpIf { condition: destination, location: 1 },
+                    BrilligOpcode::Mov { destination, source },
+                ],
+                "the label of the empty context `b1` must resolve to the first opcode of `b2`"
+            );
+        }
+
+        /// An empty block whose only opcode was the removed jump keeps its label, which then
+        /// marks the start of the next block: jumping to it lands where the removed jump went.
+        #[test]
+        fn label_of_the_removed_jump_resolves_to_the_next_context() {
+            let mut context = create_context(FunctionId::test_new(0));
+            let (destination, source) = mov();
+            context.jump_instruction(block_label(1));
+            context.enter_context(block_label(2));
+            context.mov_instruction(destination, source);
+            context.enter_context(block_label(1));
+            context.jump_instruction(block_label(3));
+            context.enter_context(block_label(3));
+            context.mov_instruction(destination, source);
+
+            let byte_code = finish(context).byte_code;
+            assert_eq!(byte_code.len(), 3, "{byte_code:?}");
+            assert_eq!(byte_code[0], BrilligOpcode::Jump { location: 2 }, "{byte_code:?}");
+        }
+
+        #[test]
+        fn removed_jump_does_not_leave_its_call_stack_on_the_next_opcode() {
+            let mut context = create_context(FunctionId::test_new(0));
+            let (destination, source) = mov();
+            context.set_call_stack(CallStackId::new(7));
+            context.jump_instruction(block_label(1));
+            context.set_call_stack(CallStackId::root());
+            context.enter_context(block_label(1));
+            context.mov_instruction(destination, source);
+
+            let generated = finish(context);
+            assert_eq!(generated.byte_code.len(), 1, "{:?}", generated.byte_code);
+            assert!(
+                generated.locations.is_empty(),
+                "the removed jump's call stack should not be attached to the next opcode: {:?}",
+                generated.locations
+            );
+        }
     }
 }

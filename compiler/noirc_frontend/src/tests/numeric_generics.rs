@@ -306,6 +306,7 @@ fn numeric_generic_u16_array_size() {
 
 #[test]
 fn numeric_generic_field_larger_than_u32() {
+    // Regression test for https://github.com/noir-lang/noir/issues/6125
     let src = r#"
         global A: Field = 4294967297;
 
@@ -582,10 +583,7 @@ fn bool_generic_as_loop_bound() {
                        ^^^^ N has a type of bool. The only supported numeric generic types are integers and `Field`.
                        ~~~~ Unsupported numeric generic type
         let mut fields = [0; N];
-                             ^ The numeric generic is not of type `u32`
-                             ~ expected `u32`, found `bool`
         for i in 0..N { 
-                    ^ Expected type Field, found type bool
             fields[i] = i + 1;
         }
         assert(fields[0] == 1);
@@ -811,39 +809,6 @@ fn regression_10431_enum_trait_impl() {
     "#;
     let features = vec![UnstableFeature::Enums];
     check_errors_using_features(src, &features);
-}
-
-#[test]
-fn regression_10431_enum() {
-    let src = r#"
-    pub enum Foo<T> {
-        Bar(T),
-    }
-
-    impl Foo<1> {}
-             ^ Expected type, found numeric generic
-             ~ not a type
-
-    fn main() {}
-    "#;
-    let features = vec![UnstableFeature::Enums];
-    check_errors_using_features(src, &features);
-}
-
-#[test]
-fn regression_10431() {
-    let src = r#"
-    pub struct Foo<T> {
-        x: T,
-    }
-
-    impl Foo<1> {}
-             ^ Expected type, found numeric generic
-             ~ not a type
-
-    fn main() {}
-    "#;
-    check_errors(src);
 }
 
 #[test]
@@ -1187,20 +1152,6 @@ fn cannot_deduce_numeric_generic() {
 }
 
 #[test]
-fn unspecified_generic() {
-    let src = r#"
-    fn foo<T>() {}
-
-    fn main() {
-        foo();
-        ^^^ Type annotation needed
-        ~~~ Could not determine the type of the generic argument `T` declared on the function `foo`
-    }
-    "#;
-    check_errors(src);
-}
-
-#[test]
 fn regression_10520() {
     let src = r#"
     fn main() -> pub u8 {
@@ -1239,21 +1190,6 @@ fn trait_incorrect_generic_count() {
     impl Trait for u32 {
         fn trait_fn<A, B>(x: A) -> A { x }
            ^^^^^^^^ trait_fn expects 1 generic but 2 were given
-    }
-    "#;
-    check_errors(src);
-}
-
-#[test]
-fn type_annotation_needed_on_struct_constructor() {
-    let src = r#"
-    struct Foo<T> {
-    }
-
-    fn main() {
-        let _foo = Foo {};
-                   ^^^ Type annotation needed
-                   ~~~ Could not determine the type of the generic argument `T` declared on the struct `Foo`
     }
     "#;
     check_errors(src);
@@ -1323,6 +1259,19 @@ fn normal_generic_as_array_length_in_trait_impl() {
         fn my_eq(self, _other: Self) -> bool {
             true
         }
+    }
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn placeholder_numeric_generic_type_used_as_array_length() {
+    let src = r#"
+    pub fn arr<let N: _>(x: [Field; N]) -> Field {
+                      ^ The placeholder `_` is not allowed in numeric generics
+                      ^ N has a type of _. The only supported numeric generic types are integers and `Field`.
+                      ~ Unsupported numeric generic type
+        x[0]
     }
     "#;
     check_errors(src);

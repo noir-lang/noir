@@ -320,7 +320,7 @@ impl<'a, F: AcirField, B: BlackBoxFunctionSolver<F>> VM<'a, F, B> {
     }
 
     pub fn get_fuzzing_trace(&self) -> Vec<u32> {
-        self.fuzzing_trace.as_ref().map(|trace| trace.get_trace()).unwrap_or_default()
+        self.fuzzing_trace.as_ref().map_or_default(|trace| trace.get_trace())
     }
 
     /// Execute a single opcode:

@@ -46,6 +46,7 @@ use crate::{
 
 use super::{
     Elaborator, TypedPathSegment,
+    item_context::{ItemContext, ModuleContext},
     path_resolution::{PathResolutionTarget, TypedPath},
 };
 
@@ -108,6 +109,9 @@ impl Column {
 #[derive(Clone)]
 pub(super) struct Row {
     columns: Vec<Column>,
+    /// Guard expression for a guarded match arm (`match arm if <cond>`). Guarded arms are not yet
+    /// parseable, so this is currently always `None`; the downstream `HirMatch::Guard` lowering is
+    /// already wired to handle it once guards are supported.
     guard: Option<RowBody>,
     body: RowBody,
     original_body: RowBody,
@@ -145,7 +149,7 @@ impl Elaborator<'_> {
             }
         } else {
             for (type_id, typ) in enums {
-                self.unresolved_enum_variants.insert(
+                self.session.deferred.enum_variants.register(
                     *type_id,
                     UnresolvedEnumVariants {
                         enum_def: typ.enum_def.clone(),
@@ -154,13 +158,13 @@ impl Elaborator<'_> {
                 );
             }
         }
-        self.generics.clear();
+        self.item.generics.clear_params();
     }
 
     /// If `type_id` was registered for deferred variant resolution, resolve it
     /// now. No-op for enums whose variants have already been resolved.
     pub(crate) fn define_enum_variants_if_undefined(&mut self, type_id: TypeId) {
-        let Some(info) = self.unresolved_enum_variants.remove(&type_id) else {
+        let Some(info) = self.session.deferred.enum_variants.take(&type_id) else {
             return;
         };
         self.resolve_one_enum_variants(type_id, info.module_id, &info.enum_def);
@@ -170,9 +174,7 @@ impl Elaborator<'_> {
     /// in `skip`.
     #[tracing::instrument(level = "trace", skip_all)]
     pub(super) fn resolve_unresolved_enum_variants_skipping(&mut self, skip: &HashSet<TypeId>) {
-        let to_resolve: Vec<TypeId> =
-            self.unresolved_enum_variants.keys().copied().filter(|id| !skip.contains(id)).collect();
-        for type_id in to_resolve {
+        for type_id in self.session.deferred.enum_variants.keys_except(skip) {
             self.define_enum_variants_if_undefined(type_id);
         }
     }
@@ -186,16 +188,27 @@ impl Elaborator<'_> {
         module_id: LocalModuleId,
         enum_def: &NoirEnumeration,
     ) {
-        let previous_local_module = self.replace_local_module(module_id);
-        let previous_current_item = self.current_item.replace(DependencyId::DataType(type_id));
+        // Enum variants are resolved at the module level. This can run on demand from the
+        // middle of another item (e.g. an impl method that matches on the enum), so the enum
+        // gets a context of its own: the item's generics and `Self` type would otherwise be
+        // visible to the variant types.
+        let context =
+            ItemContext::new(ModuleContext::of_item(module_id, DependencyId::DataType(type_id)))
+                .in_comptime(enum_def.comptime)
+                .disallowing_impl_trait(super::types::ImplTraitDisallowedContext::EnumVariant);
+        self.with_item_context(context, |this| {
+            this.resolve_one_enum_variants_in_context(type_id, enum_def);
+        });
+    }
 
-        let previous_in_comptime_context =
-            std::mem::replace(&mut self.in_comptime_context, enum_def.comptime);
-
-        // Enum variants are resolved at the module level: clear any generics
-        // that an outer caller may have in scope.
-        let previous_generics = std::mem::take(&mut self.generics);
-
+    /// Does the work of [`Self::resolve_one_enum_variants`].
+    ///
+    /// Expects the enum's own [`ItemContext`] to be installed.
+    fn resolve_one_enum_variants_in_context(
+        &mut self,
+        type_id: TypeId,
+        enum_def: &NoirEnumeration,
+    ) {
         let datatype = self.interner.get_type(type_id);
         let datatype_ref = datatype.borrow();
         let generics = datatype_ref.generic_types();
@@ -214,13 +227,12 @@ impl Elaborator<'_> {
         self.resolving_ids.insert(type_id);
 
         let wildcard_allowed = WildcardAllowed::No(WildcardDisallowedContext::EnumVariant);
-        let previous_impl_trait_context = self
-            .impl_trait_is_disallowed
-            .replace(super::types::ImplTraitDisallowedContext::EnumVariant);
         for (i, variant) in enum_def.variants.iter().enumerate() {
             let parameters = variant.item.parameters.as_ref();
             let types = parameters.map(|params| {
-                vecmap(params, |typ| self.resolve_type(typ.clone(), wildcard_allowed))
+                // `use_type` so a struct mentioned in a variant payload counts as constructed,
+                // for the same reason as struct fields (see `resolve_struct_fields`).
+                vecmap(params, |typ| self.use_type(typ.clone(), wildcard_allowed))
             });
             let name = variant.item.name.clone();
 
@@ -244,14 +256,7 @@ impl Elaborator<'_> {
             self.interner.add_definition_location(reference_id, location);
         }
 
-        self.impl_trait_is_disallowed = previous_impl_trait_context;
-
         self.resolving_ids.remove(&type_id);
-
-        self.generics = previous_generics;
-        self.in_comptime_context = previous_in_comptime_context;
-        self.current_item = previous_current_item;
-        self.local_module = previous_local_module;
     }
 
     /// Defines the value of an enum variant that we resolve an enum
@@ -336,9 +341,9 @@ impl Elaborator<'_> {
         let statement_id = self.interner.get_global(global_id).let_statement;
         self.interner.replace_statement(statement_id, let_statement);
 
-        let global = self.interner.get_global_mut(global_id);
-        global.value = GlobalValue::Resolved(Value::Enum(variant_index, Vec::new(), typ));
-        global.is_enum_variant = true;
+        let value = Value::Enum(variant_index, Vec::new(), typ);
+        self.interner.resolve_global(global_id, value, false, self.files);
+        self.interner.get_global_mut(global_id).is_enum_variant = true;
 
         Self::get_module_mut(self.def_maps, type_id.module_id())
             .declare_global(name.clone(), enum_.visibility, global_id)
@@ -1558,7 +1563,10 @@ impl<'elab, 'ctx> MatchCompiler<'elab, 'ctx> {
     fn issue_missing_cases_error_for_type(&mut self, type_matched_on: &Type, location: Location) {
         let typ = type_matched_on.follow_bindings_shallow();
         if let Type::DataType(shared, _) = typ.as_ref() {
-            self.elaborator.define_enum_variants_if_undefined(shared.borrow().id);
+            // Resolving the variants borrows the type mutably, so the borrow taken to read the
+            // id must not be alive during the call.
+            let type_id = shared.borrow().id;
+            self.elaborator.define_enum_variants_if_undefined(type_id);
         }
         if let Type::DataType(shared, generics) = typ.as_ref()
             && let Some(variants) = shared.borrow().get_variants(generics)
