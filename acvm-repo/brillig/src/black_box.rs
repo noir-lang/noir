@@ -138,6 +138,18 @@ pub enum BlackBoxOp {
         #[tag(4)]
         output_bits: MemoryAddress,
     },
+    /// Encrypts a message using AES-256.
+    #[tag(11)]
+    AES256Encrypt {
+        #[tag(0)]
+        inputs: HeapArray,
+        #[tag(1)]
+        iv: HeapArray,
+        #[tag(2)]
+        key: HeapArray,
+        #[tag(3)]
+        outputs: HeapArray,
+    },
 }
 
 impl std::fmt::Display for BlackBoxOp {
@@ -207,6 +219,12 @@ impl std::fmt::Display for BlackBoxOp {
                 write!(
                     f,
                     "to_radix(input: {input}, radix: {radix}, num_limbs: {num_limbs}, output_pointer: {output_pointer}, output_bits: {output_bits})"
+                )
+            }
+            BlackBoxOp::AES256Encrypt { inputs, iv, key, outputs } => {
+                write!(
+                    f,
+                    "aes_256_encrypt(inputs: {inputs}, iv: {iv}, key: {key}, outputs: {outputs})"
                 )
             }
         }

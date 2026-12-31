@@ -262,13 +262,13 @@ fn regression_7088() {
 
 fn get_program_captures(src: &str) -> Vec<Vec<String>> {
     let (program, context, _errors) = get_program(src);
-    let interner = context.def_interner;
+    let interner = &context.def_interner;
     let mut all_captures: Vec<Vec<String>> = Vec::new();
     for func in program.into_sorted().functions {
         let func_id = interner.find_function(func.item.name()).unwrap();
         let hir_func = interner.function(&func_id);
         // Iterate over function statements and apply filtering function
-        find_lambda_captures(hir_func.block(&interner).statements(), &interner, &mut all_captures);
+        find_lambda_captures(hir_func.block(interner).statements(), interner, &mut all_captures);
     }
     all_captures
 }
@@ -412,14 +412,19 @@ fn mutate_with_reference_in_lambda() {
 
 #[test]
 fn mutate_with_mut_reference_in_lambda() {
+    // `x` itself is a `mut` binding holding a `&mut`; the lambda only writes through the
+    // reference, so capturing it is allowed. The reassignment afterwards is what makes the
+    // `mut` on `x` necessary.
     let src = r#"
     fn main() {
-        let x = &mut 3;
+        let mut x = &mut 3;
         let f = || {
             *x += 2;
         };
         f();
         assert(*x == 5);
+        x = &mut 10;
+        assert(*x == 10);
     }
     "#;
     assert_no_errors(src);
@@ -628,6 +633,23 @@ fn global_captured_closure_cannot_be_inlined() {
 }
 
 #[test]
+fn unused_global_captured_closure_is_not_an_error() {
+    // A global's value is lowered to runtime HIR when it is resolved, but a value that cannot be
+    // inlined is only an error at a runtime use of the global.
+    let src = r#"
+    global ADD_ONE: fn[(Field,)](Field) -> Field = {
+        let offset = 1;
+        |x: Field| x + offset
+    };
+
+    fn main(x: Field) -> pub Field {
+        x
+    }
+    "#;
+    crate::test_utils::get_monomorphized(src).expect("an unused global should not fail to compile");
+}
+
+#[test]
 fn macro_unquote_captured_closure_cannot_be_inlined() {
     let src = r#"
     comptime fn make_adder() -> Quoted {
@@ -644,4 +666,33 @@ fn macro_unquote_captured_closure_cannot_be_inlined() {
     }
     "#;
     check_errors(src);
+}
+
+/// Assigning `(p, q, 1)` into an array of `(q, r, p)` makes `p`, `q` and `r` one numeric type, so
+/// passing a `Field` as `q` and a `u8` as `r` is a type error, whichever tuple is assigned to the
+/// other.
+#[test_case::test_case("(q, r, p)", "(p, q, 1)" ; "rotation_in_array")]
+#[test_case::test_case("(p, q, 1)", "(q, r, p)" ; "rotation_in_assignment")]
+fn numeric_rotation_in_array_assignment_relates_every_closure_parameter(
+    array_element: &str,
+    assigned: &str,
+) {
+    let src = format!(
+        r#"
+    fn main(a: Field, b: u8) -> pub u8 {{
+                                    ^^ expected type u8, found type Field
+                                    ~~ expected u8 because of return type
+        let g = |p, q, r| {{
+            let mut arr = [{array_element}];
+            arr[0] = {assigned};
+            let (_, x, _) = arr[0];
+            x
+        }};
+        g(7, a, b)
+        ~~~~~~~~~~ Field returned here
+                ^ Expected type Field, found type u8
+    }}
+    "#
+    );
+    check_errors(&src);
 }

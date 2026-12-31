@@ -1869,7 +1869,67 @@ namespace Acir {
             }
         };
 
-        std::variant<AES128Encrypt, Blake2s, Blake3, Keccakf1600, EcdsaSecp256k1, EcdsaSecp256r1, MultiScalarMul, EmbeddedCurveAdd, Poseidon2Permutation, Sha256Compression, ToRadix> value;
+        struct AES256Encrypt {
+            Acir::HeapArray inputs;
+            Acir::HeapArray iv;
+            Acir::HeapArray key;
+            Acir::HeapArray outputs;
+
+            friend bool operator==(const AES256Encrypt&, const AES256Encrypt&);
+
+            void msgpack_pack(auto& packer) const {
+                packer.pack_array(4);
+                packer.pack(inputs);
+                packer.pack(iv);
+                packer.pack(key);
+                packer.pack(outputs);
+            }
+
+            void msgpack_unpack(msgpack::object const& o) {
+                std::string name = "AES256Encrypt";
+                if (o.type == msgpack::type::MAP) {
+                    if (Helpers::is_int_keyed_map(o)) {
+                        Helpers::int_map_dispatch(o, name, [&](uint8_t tag, msgpack::object const& val) {
+                            switch (tag) {
+                                case 0:
+                                    Helpers::convert_or_throw(val, name, "inputs", inputs);
+                                    break;
+                                case 1:
+                                    Helpers::convert_or_throw(val, name, "iv", iv);
+                                    break;
+                                case 2:
+                                    Helpers::convert_or_throw(val, name, "key", key);
+                                    break;
+                                case 3:
+                                    Helpers::convert_or_throw(val, name, "outputs", outputs);
+                                    break;
+                                default:
+                                    std::cerr << val << std::endl;
+                                    throw_or_abort("unknown tag for AES256Encrypt: " + std::to_string(tag));
+                            }
+                        });
+                    } else {
+                        Helpers::check_size(o.via.map.size, name, 4, 0);
+                        auto kvmap = Helpers::make_kvmap(o, name);
+                        Helpers::conv_fld_from_kvmap(kvmap, name, "inputs", inputs, false);
+                        Helpers::conv_fld_from_kvmap(kvmap, name, "iv", iv, false);
+                        Helpers::conv_fld_from_kvmap(kvmap, name, "key", key, false);
+                        Helpers::conv_fld_from_kvmap(kvmap, name, "outputs", outputs, false);
+                    }
+                } else if (o.type == msgpack::type::ARRAY) {
+                    auto array = o.via.array;
+                    Helpers::check_size(array.size, name, 4, 0);
+                    Helpers::conv_fld_from_array(array, name, "inputs", inputs, 0);
+                    Helpers::conv_fld_from_array(array, name, "iv", iv, 1);
+                    Helpers::conv_fld_from_array(array, name, "key", key, 2);
+                    Helpers::conv_fld_from_array(array, name, "outputs", outputs, 3);
+                } else {
+                    throw_or_abort("expected MAP or ARRAY for " + name);
+                }
+            }
+        };
+
+        std::variant<AES128Encrypt, Blake2s, Blake3, Keccakf1600, EcdsaSecp256k1, EcdsaSecp256r1, MultiScalarMul, EmbeddedCurveAdd, Poseidon2Permutation, Sha256Compression, ToRadix, AES256Encrypt> value;
 
         friend bool operator==(const BlackBoxOp&, const BlackBoxOp&);
 
@@ -1920,6 +1980,10 @@ namespace Acir {
                     break;
                 case 10:
                     tag = "ToRadix";
+                    is_unit = false;
+                    break;
+                case 11:
+                    tag = "AES256Encrypt";
                     is_unit = false;
                     break;
                 default:
@@ -2076,6 +2140,17 @@ namespace Acir {
                         value = v;
                         break;
                     }
+                    case 11: {
+                        AES256Encrypt v;
+                        try {
+                            o.via.map.ptr[0].val.convert(v);
+                        } catch (const msgpack::type_error&) {
+                            std::cerr << o << std::endl;
+                            throw_or_abort("error converting into enum variant 'BlackBoxOp::AES256Encrypt'");
+                        }
+                        value = v;
+                        break;
+                    }
                     default:
                         std::cerr << o << std::endl;
                         throw_or_abort("unknown 'BlackBoxOp' enum variant tag: " + std::to_string(tag));
@@ -2211,6 +2286,17 @@ namespace Acir {
                     } catch (const msgpack::type_error&) {
                         std::cerr << o << std::endl;
                         throw_or_abort("error converting into enum variant 'BlackBoxOp::ToRadix'");
+                    }
+                    
+                    value = v;
+                }
+                else if (tag == "AES256Encrypt") {
+                    AES256Encrypt v;
+                    try {
+                        o.via.map.ptr[0].val.convert(v);
+                    } catch (const msgpack::type_error&) {
+                        std::cerr << o << std::endl;
+                        throw_or_abort("error converting into enum variant 'BlackBoxOp::AES256Encrypt'");
                     }
                     
                     value = v;
@@ -5151,7 +5237,67 @@ namespace Acir {
             }
         };
 
-        std::variant<AES128Encrypt, AND, XOR, RANGE, Blake2s, Blake3, EcdsaSecp256k1, EcdsaSecp256r1, MultiScalarMul, EmbeddedCurveAdd, Keccakf1600, RecursiveAggregation, Poseidon2Permutation, Sha256Compression> value;
+        struct AES256Encrypt {
+            std::vector<Acir::FunctionInput> inputs;
+            std::shared_ptr<std::array<Acir::FunctionInput, 16>> iv;
+            std::shared_ptr<std::array<Acir::FunctionInput, 32>> key;
+            std::vector<Acir::Witness> outputs;
+
+            friend bool operator==(const AES256Encrypt&, const AES256Encrypt&);
+
+            void msgpack_pack(auto& packer) const {
+                packer.pack_array(4);
+                packer.pack(inputs);
+                packer.pack(iv);
+                packer.pack(key);
+                packer.pack(outputs);
+            }
+
+            void msgpack_unpack(msgpack::object const& o) {
+                std::string name = "AES256Encrypt";
+                if (o.type == msgpack::type::MAP) {
+                    if (Helpers::is_int_keyed_map(o)) {
+                        Helpers::int_map_dispatch(o, name, [&](uint8_t tag, msgpack::object const& val) {
+                            switch (tag) {
+                                case 0:
+                                    Helpers::convert_or_throw(val, name, "inputs", inputs);
+                                    break;
+                                case 1:
+                                    Helpers::convert_or_throw(val, name, "iv", iv);
+                                    break;
+                                case 2:
+                                    Helpers::convert_or_throw(val, name, "key", key);
+                                    break;
+                                case 3:
+                                    Helpers::convert_or_throw(val, name, "outputs", outputs);
+                                    break;
+                                default:
+                                    std::cerr << val << std::endl;
+                                    throw_or_abort("unknown tag for AES256Encrypt: " + std::to_string(tag));
+                            }
+                        });
+                    } else {
+                        Helpers::check_size(o.via.map.size, name, 4, 0);
+                        auto kvmap = Helpers::make_kvmap(o, name);
+                        Helpers::conv_fld_from_kvmap(kvmap, name, "inputs", inputs, false);
+                        Helpers::conv_fld_from_kvmap(kvmap, name, "iv", iv, false);
+                        Helpers::conv_fld_from_kvmap(kvmap, name, "key", key, false);
+                        Helpers::conv_fld_from_kvmap(kvmap, name, "outputs", outputs, false);
+                    }
+                } else if (o.type == msgpack::type::ARRAY) {
+                    auto array = o.via.array;
+                    Helpers::check_size(array.size, name, 4, 0);
+                    Helpers::conv_fld_from_array(array, name, "inputs", inputs, 0);
+                    Helpers::conv_fld_from_array(array, name, "iv", iv, 1);
+                    Helpers::conv_fld_from_array(array, name, "key", key, 2);
+                    Helpers::conv_fld_from_array(array, name, "outputs", outputs, 3);
+                } else {
+                    throw_or_abort("expected MAP or ARRAY for " + name);
+                }
+            }
+        };
+
+        std::variant<AES128Encrypt, AND, XOR, RANGE, Blake2s, Blake3, EcdsaSecp256k1, EcdsaSecp256r1, MultiScalarMul, EmbeddedCurveAdd, Keccakf1600, RecursiveAggregation, Poseidon2Permutation, Sha256Compression, AES256Encrypt> value;
 
         friend bool operator==(const BlackBoxFuncCall&, const BlackBoxFuncCall&);
 
@@ -5214,6 +5360,10 @@ namespace Acir {
                     break;
                 case 13:
                     tag = "Sha256Compression";
+                    is_unit = false;
+                    break;
+                case 14:
+                    tag = "AES256Encrypt";
                     is_unit = false;
                     break;
                 default:
@@ -5403,6 +5553,17 @@ namespace Acir {
                         value = v;
                         break;
                     }
+                    case 14: {
+                        AES256Encrypt v;
+                        try {
+                            o.via.map.ptr[0].val.convert(v);
+                        } catch (const msgpack::type_error&) {
+                            std::cerr << o << std::endl;
+                            throw_or_abort("error converting into enum variant 'BlackBoxFuncCall::AES256Encrypt'");
+                        }
+                        value = v;
+                        break;
+                    }
                     default:
                         std::cerr << o << std::endl;
                         throw_or_abort("unknown 'BlackBoxFuncCall' enum variant tag: " + std::to_string(tag));
@@ -5571,6 +5732,17 @@ namespace Acir {
                     } catch (const msgpack::type_error&) {
                         std::cerr << o << std::endl;
                         throw_or_abort("error converting into enum variant 'BlackBoxFuncCall::Sha256Compression'");
+                    }
+                    
+                    value = v;
+                }
+                else if (tag == "AES256Encrypt") {
+                    AES256Encrypt v;
+                    try {
+                        o.via.map.ptr[0].val.convert(v);
+                    } catch (const msgpack::type_error&) {
+                        std::cerr << o << std::endl;
+                        throw_or_abort("error converting into enum variant 'BlackBoxFuncCall::AES256Encrypt'");
                     }
                     
                     value = v;
@@ -8323,6 +8495,38 @@ Acir::BlackBoxFuncCall::Sha256Compression serde::Deserializable<Acir::BlackBoxFu
 
 namespace Acir {
 
+    inline bool operator==(const BlackBoxFuncCall::AES256Encrypt &lhs, const BlackBoxFuncCall::AES256Encrypt &rhs) {
+        if (!(lhs.inputs == rhs.inputs)) { return false; }
+        if (!(lhs.iv == rhs.iv)) { return false; }
+        if (!(lhs.key == rhs.key)) { return false; }
+        if (!(lhs.outputs == rhs.outputs)) { return false; }
+        return true;
+    }
+
+} // end of namespace Acir
+
+template <>
+template <typename Serializer>
+void serde::Serializable<Acir::BlackBoxFuncCall::AES256Encrypt>::serialize(const Acir::BlackBoxFuncCall::AES256Encrypt &obj, Serializer &serializer) {
+    serde::Serializable<decltype(obj.inputs)>::serialize(obj.inputs, serializer);
+    serde::Serializable<decltype(obj.iv)>::serialize(obj.iv, serializer);
+    serde::Serializable<decltype(obj.key)>::serialize(obj.key, serializer);
+    serde::Serializable<decltype(obj.outputs)>::serialize(obj.outputs, serializer);
+}
+
+template <>
+template <typename Deserializer>
+Acir::BlackBoxFuncCall::AES256Encrypt serde::Deserializable<Acir::BlackBoxFuncCall::AES256Encrypt>::deserialize(Deserializer &deserializer) {
+    Acir::BlackBoxFuncCall::AES256Encrypt obj;
+    obj.inputs = serde::Deserializable<decltype(obj.inputs)>::deserialize(deserializer);
+    obj.iv = serde::Deserializable<decltype(obj.iv)>::deserialize(deserializer);
+    obj.key = serde::Deserializable<decltype(obj.key)>::deserialize(deserializer);
+    obj.outputs = serde::Deserializable<decltype(obj.outputs)>::deserialize(deserializer);
+    return obj;
+}
+
+namespace Acir {
+
     inline bool operator==(const BlackBoxOp &lhs, const BlackBoxOp &rhs) {
         if (!(lhs.value == rhs.value)) { return false; }
         return true;
@@ -8679,6 +8883,38 @@ Acir::BlackBoxOp::ToRadix serde::Deserializable<Acir::BlackBoxOp::ToRadix>::dese
     obj.output_pointer = serde::Deserializable<decltype(obj.output_pointer)>::deserialize(deserializer);
     obj.num_limbs = serde::Deserializable<decltype(obj.num_limbs)>::deserialize(deserializer);
     obj.output_bits = serde::Deserializable<decltype(obj.output_bits)>::deserialize(deserializer);
+    return obj;
+}
+
+namespace Acir {
+
+    inline bool operator==(const BlackBoxOp::AES256Encrypt &lhs, const BlackBoxOp::AES256Encrypt &rhs) {
+        if (!(lhs.inputs == rhs.inputs)) { return false; }
+        if (!(lhs.iv == rhs.iv)) { return false; }
+        if (!(lhs.key == rhs.key)) { return false; }
+        if (!(lhs.outputs == rhs.outputs)) { return false; }
+        return true;
+    }
+
+} // end of namespace Acir
+
+template <>
+template <typename Serializer>
+void serde::Serializable<Acir::BlackBoxOp::AES256Encrypt>::serialize(const Acir::BlackBoxOp::AES256Encrypt &obj, Serializer &serializer) {
+    serde::Serializable<decltype(obj.inputs)>::serialize(obj.inputs, serializer);
+    serde::Serializable<decltype(obj.iv)>::serialize(obj.iv, serializer);
+    serde::Serializable<decltype(obj.key)>::serialize(obj.key, serializer);
+    serde::Serializable<decltype(obj.outputs)>::serialize(obj.outputs, serializer);
+}
+
+template <>
+template <typename Deserializer>
+Acir::BlackBoxOp::AES256Encrypt serde::Deserializable<Acir::BlackBoxOp::AES256Encrypt>::deserialize(Deserializer &deserializer) {
+    Acir::BlackBoxOp::AES256Encrypt obj;
+    obj.inputs = serde::Deserializable<decltype(obj.inputs)>::deserialize(deserializer);
+    obj.iv = serde::Deserializable<decltype(obj.iv)>::deserialize(deserializer);
+    obj.key = serde::Deserializable<decltype(obj.key)>::deserialize(deserializer);
+    obj.outputs = serde::Deserializable<decltype(obj.outputs)>::deserialize(deserializer);
     return obj;
 }
 

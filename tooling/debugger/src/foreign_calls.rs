@@ -165,11 +165,7 @@ impl ForeignCallExecutor<FieldElement> for DefaultDebugForeignCallExecutor {
                         .collect();
                     let values: Vec<FieldElement> = (0..n - 1 - arity)
                         .flat_map(|i| {
-                            foreign_call
-                                .inputs
-                                .get(1 + i)
-                                .map(|fci| fci.fields())
-                                .unwrap_or_default()
+                            foreign_call.inputs.get(1 + i).map_or_default(|fci| fci.fields())
                         })
                         .collect();
                     self.debug_vars.assign_field(var_id, indexes, &values);

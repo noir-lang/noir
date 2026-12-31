@@ -103,6 +103,26 @@ pub fn validate_witness<F: AcirField>(
                             }
                         }
                     }
+                    BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs } => {
+                        let ciphertext = blackbox::aes128::execute_aes256_encryption_opcode(
+                            witness_map,
+                            inputs,
+                            iv,
+                            key,
+                        )?;
+                        for (output_witness, value) in outputs.iter().zip_eq(ciphertext) {
+                            let witness_value = witness_value(output_witness, witness_map)?;
+                            let output_value = F::from(u128::from(value));
+                            if witness_value != output_value {
+                                return Err(unsatisfied_constraint(
+                                    opcode_index,
+                                    format!(
+                                        "AES256 opcode violation: expected {output_value} but found {witness_value} for output witness {output_witness}",
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     BlackBoxFuncCall::AND { lhs, rhs, num_bits, output } => {
                         let lhs_value = input_to_value(witness_map, *lhs)?;
                         let rhs_value = input_to_value(witness_map, *rhs)?;
@@ -299,8 +319,15 @@ pub fn validate_witness<F: AcirField>(
                         let mut state = [0; 25];
                         for (it, input) in state.iter_mut().zip_eq(inputs.as_ref()) {
                             let witness_assignment = input_to_value(witness_map, *input)?;
-                            let lane = witness_assignment.try_to_u64();
-                            *it = lane.unwrap();
+                            check_fits_in_bits(
+                                witness_assignment,
+                                64,
+                                opcode_index,
+                                "Keccakf1600",
+                            )?;
+                            *it = witness_assignment
+                                .try_to_u64()
+                                .expect("value was just checked to fit in 64 bits");
                         }
                         let output_state = keccakf1600(state)?;
                         for (output_witness, value) in outputs.iter().zip_eq(output_state) {
@@ -469,7 +496,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use acir::{
-        AcirField, FieldElement,
+        AcirField, BlackBoxFunc, FieldElement,
         circuit::{
             Circuit, Opcode, OpcodeLocation, PublicInputs,
             brillig::{BrilligFunctionId, BrilligInputs, BrilligOutputs},
@@ -508,6 +535,82 @@ mod tests {
             assert_messages: Default::default(),
             function_name: "test".to_string(),
         }
+    }
+
+    /// Builds a Keccakf1600 circuit over input witnesses `0..25` and output witnesses `25..50`.
+    fn keccakf1600_circuit() -> Circuit<FieldElement> {
+        let inputs: Box<[FunctionInput<FieldElement>; 25]> =
+            Box::new(std::array::from_fn(|i| FunctionInput::Witness(Witness(i as u32))));
+        let outputs: Box<[Witness; 25]> =
+            Box::new(std::array::from_fn(|i| Witness((25 + i) as u32)));
+        make_circuit(vec![Opcode::BlackBoxFuncCall(BlackBoxFuncCall::Keccakf1600 {
+            inputs,
+            outputs,
+        })])
+    }
+
+    #[test]
+    fn test_keccakf1600_out_of_range_lane_does_not_panic() {
+        // A lane holding 2^64 does not fit in 64 bits: `validate_witness` must report a
+        // graceful, opcode-located constraint violation rather than panicking on the
+        // internal `try_to_u64` conversion.
+        let circuit = keccakf1600_circuit();
+        let mut witness_map = WitnessMap::new();
+        witness_map.insert(Witness(0), FieldElement::from(1u128 << 64));
+        for i in 1..50u32 {
+            witness_map.insert(Witness(i), FieldElement::zero());
+        }
+
+        let backend = Bn254BlackBoxSolver;
+        assert_unsatisfied_constraint(
+            validate_witness(&backend, &witness_map, &circuit),
+            0,
+            "Keccakf1600 opcode violation: value 18446744073709551616 does not fit in 64 bits",
+        );
+    }
+
+    #[test]
+    fn test_multi_scalar_mul_mixed_scalar_limbs_rejected() {
+        // The `MultiScalarMul` opcode requires each scalar's `(lo, hi)` limbs to be
+        // uniformly witnesses or uniformly constants, just like each point's coordinates.
+        // A witness cannot satisfy a circuit whose declared input shape is invalid, so
+        // `validate_witness` must reject the circuit rather than compute an output for it.
+        let generator_y = FieldElement::try_from_str(
+            "17631683881184975370165255887551781615748388533673675138860",
+        )
+        .unwrap();
+
+        let circuit =
+            make_circuit(vec![Opcode::BlackBoxFuncCall(BlackBoxFuncCall::MultiScalarMul {
+                points: vec![
+                    FunctionInput::Witness(Witness(0)),
+                    FunctionInput::Witness(Witness(1)),
+                ],
+                scalars: vec![
+                    FunctionInput::Constant(FieldElement::one()),
+                    FunctionInput::Witness(Witness(2)),
+                ],
+                predicate: FunctionInput::Constant(FieldElement::one()),
+                outputs: (Witness(3), Witness(4)),
+            })]);
+
+        let witness_map = WitnessMap::from(BTreeMap::from_iter([
+            (Witness(0), FieldElement::one()),
+            (Witness(1), generator_y),
+            (Witness(2), FieldElement::zero()),
+            (Witness(3), FieldElement::one()),
+            (Witness(4), generator_y),
+        ]));
+
+        let result = validate_witness(&Bn254BlackBoxSolver, &witness_map, &circuit);
+        let Err(OpcodeResolutionError::BlackBoxFunctionFailed(func, message)) = result else {
+            panic!("expected a mixed constant/witness scalar pair to be rejected, got {result:?}");
+        };
+        assert_eq!(func, BlackBoxFunc::MultiScalarMul);
+        assert!(
+            message.contains("both witnesses or both constants"),
+            "unexpected failure message: {message}"
+        );
     }
 
     #[test]
@@ -927,7 +1030,7 @@ mod tests {
         // Here the output witness holds an arbitrary value that no Brillig program needs to have
         // produced, and nothing constrained consumes it. Validation must still succeed because the
         // witness satisfies every constraint in the circuit (there are none). This is exactly the
-        // behaviour audit finding noir-claude#502 mistook for a bug.
+        // behavior audit finding noir-claude#502 mistook for a bug.
         let circuit = make_circuit(vec![Opcode::BrilligCall {
             id: BrilligFunctionId::new(0),
             inputs: vec![BrilligInputs::Single(Witness(1).into())],

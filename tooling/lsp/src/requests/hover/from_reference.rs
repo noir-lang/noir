@@ -517,8 +517,7 @@ fn format_function(id: FuncId, args: &ProcessRequestCallbackArgs) -> String {
         // only the method's own constraints.
         let impl_where_clause = func_meta
             .impl_id
-            .map(|impl_id| args.interner.get_impl(impl_id).where_clause.clone())
-            .unwrap_or_default();
+            .map_or_default(|impl_id| args.interner.get_impl(impl_id).where_clause.clone());
         let is_from_impl = |constraint: &TraitConstraint| {
             impl_where_clause
                 .iter()
@@ -695,7 +694,7 @@ fn format_generics_impl(generics: &[ResolvedGeneric], only_show_names: bool, str
         if only_show_names {
             string.push_str(&generic.name);
         } else {
-            match generic.kind() {
+            match &*generic.kind() {
                 noirc_frontend::Kind::Any | noirc_frontend::Kind::Normal => {
                     string.push_str(&generic.name);
                 }
@@ -883,7 +882,7 @@ impl TypeLinksGatherer<'_> {
     }
 
     fn gather_type_variable_links(&mut self, var: &TypeVariable) {
-        let var = &*var.borrow();
+        let var = var.binding();
         match var {
             TypeBinding::Bound(typ) => {
                 self.gather_type_links(typ);

@@ -1,17 +1,16 @@
 use crate::compile::{
-    JsCompileContractResult, JsCompileProgramResult, PathToFileSourceMap,
+    JsCompileContractResult, JsCompileProgramResult, PathToFileSourceMap, compile_options,
     file_manager_with_source_map,
 };
 use crate::errors::{CompileError, JsCompileError};
 use nargo::parse_all;
-use noirc_driver::{
-    CompileOptions, add_dep, compile_contract, compile_main, prepare_crate, prepare_dependency,
-};
+use noirc_driver::{add_dep, compile_contract, compile_main, prepare_crate, prepare_dependency};
 use noirc_frontend::{
     graph::{CrateId, CrateName},
     hir::Context,
 };
 use std::path::Path;
+use std::sync::Arc;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 /// This is a wrapper class that is wasm-bindgen compatible
@@ -19,9 +18,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 /// then the impl block is not picked up in javascript.
 #[wasm_bindgen]
 pub struct CompilerContext {
-    // `wasm_bindgen` currently doesn't allow lifetime parameters on structs so we must use a `'static` lifetime.
-    // `Context` must then own the `FileManager` to satisfy this lifetime.
-    context: Context<'static, 'static>,
+    context: Context,
 }
 
 #[wasm_bindgen(js_name = "CrateId")]
@@ -91,19 +88,20 @@ impl CompilerContext {
     }
 
     pub fn compile_program(
-        mut self,
+        self,
         _program_width: usize,
     ) -> Result<JsCompileProgramResult, JsCompileError> {
-        let compile_options = CompileOptions::default();
+        let compile_options = compile_options();
 
         let root_crate_id = *self.context.root_crate_id();
+        let file_manager = Arc::clone(&self.context.file_manager);
         let compiled_program =
-            compile_main(&mut self.context, root_crate_id, &compile_options, None)
+            compile_main(self.context, root_crate_id, &compile_options, Path::new(""), false, None)
                 .map_err(|errs| {
                     CompileError::with_custom_diagnostics(
                         "Failed to compile program",
                         errs,
-                        &self.context.file_manager,
+                        &file_manager,
                     )
                 })?
                 .0;
@@ -112,7 +110,7 @@ impl CompilerContext {
             CompileError::with_custom_diagnostics(
                 "Compiled program is not solvable",
                 errs,
-                &self.context.file_manager,
+                &file_manager,
             )
         })?;
         let warnings = compiled_program.warnings.clone();
@@ -121,19 +119,20 @@ impl CompilerContext {
     }
 
     pub fn compile_contract(
-        mut self,
+        self,
         _program_width: usize,
     ) -> Result<JsCompileContractResult, JsCompileError> {
-        let compile_options = CompileOptions::default();
+        let compile_options = compile_options();
 
         let root_crate_id = *self.context.root_crate_id();
+        let file_manager = Arc::clone(&self.context.file_manager);
         let compiled_contract =
-            compile_contract(&mut self.context, root_crate_id, &compile_options)
+            compile_contract(self.context, root_crate_id, &compile_options, Path::new(""))
                 .map_err(|errs| {
                     CompileError::with_custom_diagnostics(
                         "Failed to compile contract",
                         errs,
-                        &self.context.file_manager,
+                        &file_manager,
                     )
                 })?
                 .0;
@@ -221,7 +220,7 @@ fn prepare_compiler_context(
 
         let crate_id = add_noir_lib(&mut compiler_context, &lib_name);
 
-        crate_names.insert(lib_name.clone(), crate_id);
+        crate_names.insert(lib_name, crate_id);
 
         // Add the dependency edges
         compiler_context.add_dependency_edge(lib_name_string, &root_id, &crate_id)?;

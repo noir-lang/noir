@@ -7,7 +7,7 @@ use crate::{
         brillig_gen::tests::{
             execute_brillig_from_ssa_with_options, ssa_to_brillig_artifacts_with_options,
         },
-        brillig_ir::{LayoutConfig, registers::MAX_SCRATCH_SPACE},
+        brillig_ir::{LayoutConfig, ReservedRegisters, registers::MAX_SCRATCH_SPACE},
     },
     ssa::ir::map::Id,
 };
@@ -166,14 +166,13 @@ fn brillig_spill_successor_params() {
     //   3:     Spill v0 → spill[0]  (single store, offset 0 uses sp[1] directly)
     //   4-6:   Spill v0 → spill[1]  (const 1, add addr, store)
     //   7-9:   Spill v0 → spill[2]  (const 2, add addr, store)
-    //   10:    Jump to b1
-    //   11:    Reload v1 from spill[0]  (single load, offset 0 uses sp[1] directly)
-    //   12-14: Reload v2 from spill[1]  (const 1, add addr, load)
-    //   15:    v4 = v1 + v2
-    //   16-18: Reload v3 from spill[2]  (const 2, add addr, load)
-    //   19:    v5 = v4 + v3
-    //   20:    Move result to return slot
-    //   21:    Return
+    //   10:    b1: Reload v1 from spill[0]  (single load, offset 0 uses sp[1] directly)
+    //   11-13: Reload v2 from spill[1]  (const 1, add addr, load)
+    //   14:    v4 = v1 + v2
+    //   15-17: Reload v3 from spill[2]  (const 2, add addr, load)
+    //   18:    v5 = v4 + v3
+    //   19:    Move result to return slot
+    //   20:    Return
     assert_artifact_snapshot!(main, @r"
     fn main
      0: sp[1] = @1
@@ -186,18 +185,17 @@ fn brillig_spill_successor_params() {
      7: @4 = const u32 2
      8: @3 = u32 add sp[1], @4
      9: store sp[2] at @3
-    10: jump to 0 // -> 11: f0/b1
-    11: sp[3] = load sp[1] // f0/b1
-    12: @4 = const u32 1
-    13: @3 = u32 add sp[1], @4
-    14: sp[4] = load @3
-    15: sp[2] = u32 add sp[3], sp[4]
-    16: @4 = const u32 2
-    17: @3 = u32 add sp[1], @4
-    18: sp[4] = load @3
-    19: sp[3] = u32 add sp[2], sp[4]
-    20: sp[2] = sp[3]
-    21: return
+    10: sp[3] = load sp[1]
+    11: @4 = const u32 1
+    12: @3 = u32 add sp[1], @4
+    13: sp[4] = load @3
+    14: sp[2] = u32 add sp[3], sp[4]
+    15: @4 = const u32 2
+    16: @3 = u32 add sp[1], @4
+    17: sp[4] = load @3
+    18: sp[3] = u32 add sp[2], sp[4]
+    19: sp[2] = sp[3]
+    20: return
     ");
 }
 
@@ -363,18 +361,17 @@ fn brillig_spill_does_not_leak_reloaded_permanent_values_bytecode() {
     36: @4 = const u32 3
     37: @3 = u32 add sp[1], @4
     38: store sp[4] at @3
-    39: jump to 0 // -> 40: f0/b1
-    40: sp[3] = load sp[1] // f0/b1
-    41: @4 = const u32 4
-    42: @3 = u32 add sp[1], @4
-    43: sp[4] = load @3
-    44: sp[2] = u32 add sp[3], sp[4]
-    45: @4 = const u32 5
-    46: @3 = u32 add sp[1], @4
-    47: sp[4] = load @3
-    48: sp[3] = u32 add sp[2], sp[4]
-    49: sp[2] = sp[3]
-    50: return
+    39: sp[3] = load sp[1]
+    40: @4 = const u32 4
+    41: @3 = u32 add sp[1], @4
+    42: sp[4] = load @3
+    43: sp[2] = u32 add sp[3], sp[4]
+    44: @4 = const u32 5
+    45: @3 = u32 add sp[1], @4
+    46: sp[4] = load @3
+    47: sp[3] = u32 add sp[2], sp[4]
+    48: sp[2] = sp[3]
+    49: return
     ");
 }
 
@@ -533,4 +530,50 @@ fn brillig_spill_jmpif_then_arg_does_not_overwrite_param_slot() {
     );
 
     assert_eq!(result, vec![FieldElement::from(15u32)]);
+}
+
+/// A long live chain that forces register spilling with a small stack frame, and only two
+/// parameters so the entry point stays small enough to compile.
+const SPILLING_SRC: &str = "
+    brillig(inline) fn main f0 {
+      b0(v0: u32, v1: u32):
+        v2 = unchecked_add v0, v1
+        v3 = unchecked_add v2, v0
+        v4 = unchecked_add v3, v1
+        v5 = unchecked_add v4, v0
+        v6 = unchecked_add v5, v1
+        v7 = unchecked_add v6, v0
+        v8 = unchecked_add v7, v1
+        v9 = unchecked_add v2, v8
+        v10 = unchecked_add v3, v9
+        v11 = unchecked_add v4, v10
+        v12 = unchecked_add v5, v11
+        v13 = unchecked_add v6, v12
+        return v13
+    }
+    ";
+
+/// Spilling uses the fixed scratch slots `@3`/`@4`/`@5`, which bypass the `ScratchSpace` allocator's
+/// bounds check. Compiling a spilling function with fewer than `NUM_SPILL_SCRATCH_SLOTS` scratch
+/// slots must fail loudly rather than silently emitting writes outside the scratch region — the
+/// analogue of the allocator's "Scratch space too deep" assertion for procedures.
+#[test]
+#[should_panic(expected = "too small for spilling")]
+fn spilling_with_too_small_scratch_space_panics() {
+    let too_small = ReservedRegisters::NUM_SPILL_SCRATCH_SLOTS - 1;
+    let layout = LayoutConfig::new(8, 16, too_small);
+    let options = BrilligOptions { layout, ..Default::default() };
+    // Panics in codegen while building the spilling function. If the program failed to spill the
+    // assertion would not fire and this `#[should_panic]` test would fail, so it also guards that
+    // the program still spills.
+    let _ = ssa_to_brillig_artifacts_with_options(SPILLING_SRC, &options);
+}
+
+/// The boundary case: exactly `NUM_SPILL_SCRATCH_SLOTS` scratch slots is enough to spill.
+#[test]
+fn spilling_with_minimum_scratch_space_compiles() {
+    let layout = LayoutConfig::new(8, 16, ReservedRegisters::NUM_SPILL_SCRATCH_SLOTS);
+    let options = BrilligOptions { layout, ..Default::default() };
+    let brillig = ssa_to_brillig_artifacts_with_options(SPILLING_SRC, &options);
+    assert!(!brillig.ssa_function_to_brillig[&Id::test_new(0)].byte_code.is_empty());
 }

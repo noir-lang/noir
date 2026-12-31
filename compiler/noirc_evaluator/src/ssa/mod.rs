@@ -47,6 +47,7 @@ use noirc_errors::call_stack::CallStackId;
 
 use noirc_frontend::monomorphization::ast::Program;
 use noirc_frontend::{monomorphization::ast, shared::Visibility};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use ssa_gen::Ssa;
 use tracing::{Level, span};
 
@@ -172,9 +173,14 @@ pub struct SsaEvaluatorOptions {
     pub validate_between_passes: bool,
 }
 
-/// Defaults used in tests.
-impl Default for SsaEvaluatorOptions {
-    fn default() -> Self {
+impl SsaEvaluatorOptions {
+    /// Options for tests that just need a working pipeline, deliberately not a `Default` impl.
+    ///
+    /// These are not the options a user compiles with: the two correctness checks are skipped
+    /// and the inliner is at its least aggressive setting, so a test written against these runs
+    /// a different pipeline from production. `CompileOptions::as_ssa_options` is the only thing
+    /// that should build the options a real compilation uses, and it sets every field explicitly.
+    pub fn for_tests() -> Self {
         Self {
             ssa_logging: SsaLogging::None,
             ssa_logging_hide_unchanged: false,
@@ -212,8 +218,9 @@ pub fn primary_passes(options: &SsaEvaluatorOptions) -> Vec<SsaPass<'_>> {
         // Use brillig-only mem2reg before inlining.
         // Running ACIR mem2reg this early creates block parameters that cascade through
         // inlining and unrolling, causing regressions in unrolled-loop-heavy programs.
+        // Load-store forwarding is first run after defunctionalization: its alias analysis
+        // cannot see through calls to function values.
         SsaPass::new(Ssa::mem2reg_brillig, "Mem2Reg")
-            .and_then(Ssa::load_store_forwarding)
             .and_then(Ssa::remove_unused_instructions)
             .and_then(Ssa::remove_redundant_params)
             .and_then_validate(|#[allow(unused)] ssa| {
@@ -297,6 +304,8 @@ pub fn primary_passes(options: &SsaEvaluatorOptions) -> Vec<SsaPass<'_>> {
             },
             "Unrolling",
         ),
+        SsaPass::new(Ssa::lower_array_initializations, "Array initialization lowering"),
+        SsaPass::new(Ssa::flatten_trivial_conditionals, "Trivial conditional flattening"),
         SsaPass::new(Ssa::simplify_cfg, "Simplifying"),
         SsaPass::new(Ssa::mem2reg, "Mem2Reg")
             .and_then(Ssa::load_store_forwarding)
@@ -486,6 +495,10 @@ pub fn optimize_ssa_builder_into_acir(
         "Brillig Array Get and Set Optimizations",
     )])?;
 
+    // Neither back end can lower the other runtime's intrinsics. Reject any that survived the
+    // passes, which have by now removed the branches `is_unconstrained()` disables.
+    builder.ssa().check_runtime_only_intrinsics()?;
+
     let brillig = time("SSA to Brillig", options.print_codegen_timings, || {
         builder.ssa().to_brillig(&options.brillig_options)
     });
@@ -637,10 +650,13 @@ pub fn combine_artifacts(
     // assembled artifact to take advantage of Brillig side-effect information.
     let brillig_side_effects = brillig_side_effects(&generated_brillig);
 
-    let functions: Vec<SsaCircuitArtifact> = generated_acirs
-        .into_iter()
-        .zip_eq(arg_size_and_visibilities)
-        .map(|(acir, arg_size_and_visibility)| {
+    // Each ACIR function is optimized independently, so they are processed in parallel.
+    // `collect` on an indexed parallel iterator keeps the functions in their original order.
+    // The current span is entered on each worker thread so that the optimizer's tracing spans stay
+    // nested under it.
+    let span = tracing::Span::current();
+    let convert = |(acir, arg_size_and_visibility): (GeneratedAcir<FieldElement>, &Vec<_>)| {
+        span.in_scope(|| {
             convert_generated_acir_into_circuit(
                 acir,
                 arg_size_and_visibility,
@@ -651,7 +667,15 @@ pub fn combine_artifacts(
                 debug_types.clone(),
             )
         })
-        .collect();
+    };
+    let functions: Vec<_> = generated_acirs.into_iter().zip_eq(arg_size_and_visibilities).collect();
+    // A single function is optimized on the current thread, as handing it to the thread pool would
+    // only add overhead.
+    let functions: Vec<SsaCircuitArtifact> = if functions.len() > 1 {
+        functions.into_par_iter().map(convert).collect()
+    } else {
+        functions.into_iter().map(convert).collect()
+    };
 
     let error_types = error_types
         .into_iter()

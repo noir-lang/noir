@@ -59,7 +59,7 @@ use crate::{
             basic_block::BasicBlockId,
             cfg::ControlFlowGraph,
             dfg::DataFlowGraph,
-            dom::DominatorTree,
+            dom::{DominanceQueries, DominatorTree},
             function::{Function, FunctionId, RuntimeType},
             function_inserter::FunctionInserter,
             instruction::{
@@ -687,7 +687,8 @@ impl Loops {
     pub(crate) fn find_all(function: &Function, order: LoopOrder) -> Self {
         let cfg = ControlFlowGraph::with_function(function);
         let post_order = PostOrder::with_cfg(&cfg);
-        let dom_tree = DominatorTree::with_cfg_and_post_order(&cfg, &post_order);
+        let dom_tree =
+            DominatorTree::with_cfg_and_post_order(&cfg, &post_order, DominanceQueries::Enabled);
 
         let mut loops = vec![];
 
@@ -831,6 +832,7 @@ impl Loop {
                 step_field,
                 BinaryOp::Add { unchecked: false },
                 operand_type,
+                dfg.runtime().is_brillig(),
             ) {
                 BinaryEvaluationResult::Success(..) => {}
                 BinaryEvaluationResult::CouldNotEvaluate | BinaryEvaluationResult::Failure(..) => {
@@ -1060,12 +1062,22 @@ impl Loop {
         dfg: &DataFlowGraph,
         resolve_value: impl Fn(ValueId) -> ValueId,
     ) -> Option<(IntegerConstant, LoopBoundKind)> {
-        let Some(TerminatorInstruction::JmpIf { then_destination, .. }) =
+        let Some(TerminatorInstruction::JmpIf { then_destination, else_destination, .. }) =
             dfg[self.header].terminator()
         else {
             return None;
         };
         let then_branch_is_body = self.blocks.contains(then_destination);
+        let else_branch_is_body = self.blocks.contains(else_destination);
+
+        // The header's guard bounds the induction variable only if it is the loop's exit test,
+        // i.e. one of its arms leaves the loop. `codegen_loop` makes the body's first block the
+        // header, so a `loop`/`while` whose body opens with an `if` on the counter and exits
+        // further down has a header `jmpif` whose arms both stay inside the loop: that
+        // comparison is an ordinary branch and says nothing about how far the counter runs.
+        if then_branch_is_body && else_branch_is_body {
+            return None;
+        }
 
         let guard = self.induction_variable_guard(dfg, resolve_value)?;
         match guard {
@@ -1717,21 +1729,25 @@ impl Loop {
                 });
 
                 if all_operands_constant {
+                    if let Instruction::Call { func, .. } = instruction {
+                        // A retained call with constant inputs is still a runtime call after
+                        // unrolling, and its result is still a runtime value. Only calls that are
+                        // already known to be inlined may be treated as removable here.
+                        if let Value::Function(func_id) = function.dfg[*func]
+                            && let Some(&body_cost) = callee_costs.get(&func_id)
+                        {
+                            for result in results {
+                                constant_after_unroll.insert(*result);
+                            }
+                            useless_cost += body_cost;
+                        }
+                        continue;
+                    }
+
                     for result in results {
                         constant_after_unroll.insert(*result);
                     }
-                    // Use callee body cost for calls, matching count_loop_cost.
-                    // Without this, total_cost uses the callee body cost but
-                    // useless_cost would only subtract the default call overhead,
-                    // inflating useful_cost and preventing unrolling.
-                    if let Instruction::Call { func, .. } = instruction
-                        && let Value::Function(func_id) = function.dfg[*func]
-                        && let Some(&body_cost) = callee_costs.get(&func_id)
-                    {
-                        useless_cost += body_cost;
-                    } else {
-                        useless_cost += instruction.cost(*instruction_id, &function.dfg);
-                    }
+                    useless_cost += instruction.cost(*instruction_id, &function.dfg);
                 }
             }
 
@@ -1753,7 +1769,7 @@ impl Loop {
                     // A pred forms a back-edge if dest dominates it.
                     let forward_preds: Vec<_> = cfg
                         .predecessors(dest)
-                        .filter(|p| self.blocks.contains(p) && !dom.dominates_helper(dest, *p))
+                        .filter(|p| self.blocks.contains(p) && !dom.dominates(dest, *p))
                         .collect();
                     if forward_preds.is_empty() {
                         continue;
@@ -2284,9 +2300,19 @@ impl<'f> LoopIteration<'f> {
                 // independent predecessor carrying a different argument, and its parameters
                 // must be preserved so the join body runs once over the merged parameter;
                 // specializing would copy the body for this edge and drop it for the others.
+                //
+                // It must also be restricted to destinations inside the loop. A destination
+                // outside the loop is the exit edge: its body is never inlined by this
+                // iteration, so the mapping would never be consulted here, but it *would* be
+                // exported by `Loop::unroll` via `into_value_mapping` and applied to every
+                // reachable block. If the exit edge carries arguments into a later loop's
+                // header, that would freeze the later loop's parameters at this edge's values
+                // throughout the function, corrupting that loop.
                 let folding_block_dominates_destination =
                     self.dom.dominates(folding_block, original_destination);
-                if folding_block_dominates_destination {
+                if folding_block_dominates_destination
+                    && self.loop_.blocks.contains(&original_destination)
+                {
                     let destination_params = self.dfg().block_parameters(destination).to_vec();
                     for (param, arg) in destination_params.iter().zip(&arguments) {
                         self.inserter.map_value(*param, *arg);
@@ -2422,7 +2448,7 @@ mod tests {
     use crate::ssa::ir::integer::IntegerConstant;
     use crate::ssa::{
         Ssa,
-        ir::value::ValueId,
+        ir::{function::FunctionId, value::ValueId},
         opt::{assert_normalized_ssa_equals, assert_pass_does_not_affect_execution},
     };
 
@@ -3725,6 +3751,40 @@ mod tests {
         Ssa::from_str(&src).unwrap()
     }
 
+    fn brillig_unroll_retained_call_test_case(iterations: usize, helper_adds: usize) -> Ssa {
+        assert!(helper_adds >= 1, "need at least one helper instruction");
+
+        let mut helper_instructions = String::new();
+        let mut previous = "v0".to_string();
+        for value in 1..=helper_adds {
+            helper_instructions += &format!("            v{value} = add {previous}, Field 1\n");
+            previous = format!("v{value}");
+        }
+
+        let src = format!(
+            "
+        brillig(inline) pure fn main f0 {{
+          b0():
+            jmp b1(u32 0, Field 0)
+          b1(v0: u32, v1: Field):
+            v2 = lt v0, u32 {iterations}
+            jmpif v2 then: b2(), else: b3()
+          b2():
+            v3 = call f1(Field 7) -> Field
+            v4 = unchecked_add v0, u32 1
+            jmp b1(v4, v3)
+          b3():
+            return v1
+        }}
+        brillig(inline_never) pure fn helper f1 {{
+          b0(v0: Field):
+{helper_instructions}            return {previous}
+        }}
+        "
+        );
+        Ssa::from_str(&src).unwrap()
+    }
+
     /// Test case from #6470:
     /// ```text
     /// unconstrained fn __validate_gt_remainder(a_u60: [u64; 6]) -> [u64; 6] {
@@ -3887,6 +3947,31 @@ mod tests {
         let (ssa, errors) = try_unroll_loops(ssa);
         assert_eq!(errors.len(), 0);
         assert_normalized_ssa_equals(ssa, &parse_ssa().print_without_locations().to_string());
+    }
+
+    #[test]
+    fn force_unroll_counts_retained_calls_as_useful() {
+        let iterations = 1000;
+        let ssa = brillig_unroll_retained_call_test_case(iterations, 200);
+        let helper = &ssa.functions[&FunctionId::test_new(1)];
+        assert!(
+            helper.cost() > FORCE_UNROLL_THRESHOLD,
+            "the retained helper body should exceed the force-unroll threshold"
+        );
+
+        let stats = loop0_stats(&ssa);
+        assert_eq!(stats.iterations, iterations);
+        assert_eq!(stats.useful_cost(), 7, "the retained call-site cost remains useful");
+        assert!(
+            stats.unrolled_cost() > FORCE_UNROLL_THRESHOLD,
+            "retained call sites should block force-unrolling a large loop"
+        );
+
+        let ssa = ssa
+            .unroll_loops_iteratively(None, MAX_UNROLL_ITERATIONS, FORCE_UNROLL_THRESHOLD)
+            .unwrap();
+        let loops = Loops::find_all(ssa.main(), LoopOrder::InsideOut);
+        assert_eq!(loops.yet_to_unroll.len(), 1, "the retained-call loop should remain rolled");
     }
 
     #[test]
@@ -4185,6 +4270,59 @@ mod tests {
             "get_const_upper_bound should return None when the header's Lt instruction \
              does not feed the jmpif condition, but got: {upper:?}"
         );
+    }
+
+    /// Regression for noir-lang/noir-claude#1844: the header's `jmpif` bounds the induction
+    /// variable only when it is the loop's exit test, i.e. exactly one of its arms leaves the
+    /// loop. Here the header guard tests the induction variable `v1` against a constant, but
+    /// both arms (`b2` and `b3`) stay inside the loop and the loop actually exits through
+    /// `eq v1, v0` in `b4`. `codegen_loop` emits this shape for a `loop` whose body opens with
+    /// an `if` on the counter and `break`s further down. Reading the guard's constant as the
+    /// upper bound would let LICM fold the real exit to `false` and uncheck the increment, so
+    /// `get_const_upper_bound` must return `None` for every guard kind.
+    #[test_case("u32", "lt v1, u32 10"; "less than")]
+    #[test_case("u32", "eq v1, u32 10"; "equal")]
+    #[test_case("u1", "not v1"; "not")]
+    fn get_const_upper_bound_requires_exactly_one_arm_to_exit_loop(typ: &str, guard: &str) {
+        let src = format!(
+            "
+        brillig(inline) fn main f0 {{
+          b0(v0: {typ}):
+            jmp b1({typ} 0)
+          b1(v1: {typ}):
+            v2 = {guard}
+            jmpif v2 then: b2(), else: b3()
+          b2():
+            jmp b4()
+          b3():
+            jmp b4()
+          b4():
+            v3 = eq v1, v0
+            jmpif v3 then: b6(), else: b5()
+          b5():
+            v4 = add v1, {typ} 1
+            jmp b1(v4)
+          b6():
+            return v1
+        }}
+        "
+        );
+        let ssa = Ssa::from_str(&src).unwrap();
+        let function = ssa.main();
+        let loops = Loops::find_all(function, LoopOrder::OutsideIn);
+        assert_eq!(loops.yet_to_unroll.len(), 1);
+        let loop_ = &loops.yet_to_unroll[0];
+
+        let upper = loop_.get_const_upper_bound(&function.dfg, |v| v);
+        assert!(
+            upper.is_none(),
+            "get_const_upper_bound should return None when both arms of the header's jmpif \
+             stay inside the loop, but got: {upper:?}"
+        );
+
+        let pre_header = loop_.get_pre_header(function, &loops.cfg).unwrap();
+        let bounds = loop_.get_const_bounds(&function.dfg, pre_header, |v| v);
+        assert!(bounds.is_none(), "get_const_bounds should return None, but got: {bounds:?}");
     }
 
     /// Regression test: after mem2reg, loop headers can have multiple parameters
@@ -4755,7 +4893,7 @@ mod tests {
           b0(v0: u32):
             jmp b1(u32 50)
           b1(v1: u32):
-            return u32 50
+            return v1
         }
         ");
     }
@@ -4941,6 +5079,54 @@ mod tests {
             },
         );
         assert_eq!(result, Ok(vec![Value::field(100u128.into())]));
+    }
+
+    /// The value mapping `Loop::unroll` exports for post-loop replacement must not
+    /// rewrite blocks that belong to a *different* loop.
+    ///
+    /// When the final iteration folds the header's `jmpif` exit edge and that edge
+    /// carries arguments into a parameterized destination, `handle_jmpif` maps the
+    /// destination's block parameters to this edge's arguments. That specialization is
+    /// only valid local to the folded edge: if the destination is a later loop's header,
+    /// exporting it freezes that loop's parameters at their first-iteration values in
+    /// every reachable block, so its guard becomes constant, simplification folds the
+    /// header's `jmpif` into a `jmp`, and the next unrolling attempt hits the
+    /// "Expected loop header to terminate in a JmpIf" unreachable.
+    #[test]
+    fn unroll_direct_exit_to_next_loop_header_preserves_second_loop_final_value() {
+        // Two sibling loops: the first (header b1) accumulates Field 5 once and its exit
+        // edge jumps *directly* into the second loop's header b4, passing the accumulator
+        // and the second loop's initial counter as arguments. The second loop (header b4)
+        // then accumulates Field 10 once, so the program returns 0 + 5 + 10 = 15.
+        let src = "
+        acir(inline) fn main f0 {
+          b0():
+            jmp b1(u32 0, Field 0)
+          b1(v0: u32, v1: Field):
+            v2 = eq v0, u32 1
+            jmpif v2 then: b4(v1, u32 0), else: b2()
+          b2():
+            v3 = add v1, Field 5
+            v4 = unchecked_add v0, u32 1
+            jmp b1(v4, v3)
+          b4(v5: Field, v6: u32):
+            v7 = eq v6, u32 1
+            jmpif v7 then: b6(v5), else: b5()
+          b5():
+            v8 = add v5, Field 10
+            v9 = unchecked_add v6, u32 1
+            jmp b4(v8, v9)
+          b6(v10: Field):
+            return v10
+        }
+        ";
+
+        let (_, result) =
+            assert_pass_does_not_affect_execution(Ssa::from_str(src).unwrap(), vec![], |ssa| {
+                ssa.unroll_loops_iteratively(None, MAX_UNROLL_ITERATIONS, FORCE_UNROLL_THRESHOLD)
+                    .unwrap()
+            });
+        assert_eq!(result, Ok(vec![Value::field(15u128.into())]));
     }
 }
 

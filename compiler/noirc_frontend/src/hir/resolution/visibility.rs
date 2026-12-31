@@ -204,7 +204,13 @@ pub fn method_call_is_visible(
 
             // A private method defined on `Foo<i32>` should be visible when calling
             // it from an impl on `Foo<i64>`, even though the generics are different.
+            //
+            // This only applies to methods defined in the current crate. Matching the receiver
+            // type says nothing about the caller's crate: structural types such as `Field` or
+            // `[T; N]` compare equal across crates, and a trait impl's `self_type` may be a type
+            // from another crate. Methods from other crates fall through to the checks below.
             if let Some(self_type) = self_type
+                && func_meta.source_crate == current_module.krate
                 && is_same_type_regardless_generics(self_type, object_type)
             {
                 if modifiers.visibility.is_private() {
@@ -213,7 +219,7 @@ pub fn method_call_is_visible(
                     // block in a different module, extending the type with new methods, then
                     // we should only access public parts defined in other modules, or private
                     // ones defined in the same extension.
-                    let def_map = &def_maps[&current_module.krate];
+                    let def_map = &def_maps[&func_meta.source_crate];
                     // Cannot call `type_member_is_visible` because it goes up to the parent;
                     // the `func_meta.source_module` already seems to be the parent.
                     return module_is_descendant_of_target(
@@ -222,8 +228,7 @@ pub fn method_call_is_visible(
                         func_meta.source_module,
                     );
                 } else {
-                    // If visibility is PublicCrate, then we are good, because is_same_type_regardless_generics
-                    // already checked that the types are the same, so we are in the same crate.
+                    // `PublicCrate` methods are visible anywhere in the crate that defines them.
                     return true;
                 }
             }
@@ -279,12 +284,6 @@ fn is_same_type_regardless_generics(type1: &Type, type2: &Type) -> bool {
     }
 
     match (type1.follow_bindings(), type2.follow_bindings()) {
-        (Type::Array(..), Type::Array(..)) => true,
-        (Type::Vector(..), Type::Vector(..)) => true,
-        (Type::String(..), Type::String(..)) => true,
-        (Type::FmtString(..), Type::FmtString(..)) => true,
-        (Type::Tuple(..), Type::Tuple(..)) => true,
-        (Type::Function(..), Type::Function(..)) => true,
         (Type::DataType(data_type1, ..), Type::DataType(data_type2, ..)) => {
             data_type1.borrow().id == data_type2.borrow().id
         }
@@ -321,5 +320,44 @@ pub fn module_def_id_visibility(
             let global_info = interner.get_global(global_id);
             global_info.visibility
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn array_type(element: Type, length: u32) -> Type {
+        Type::Array(Box::new(element), Box::new(Type::constant_u32(length)))
+    }
+
+    #[test]
+    fn composite_primitive_types_must_match_exactly_for_visibility() {
+        let array_u32_4 = array_type(Type::u32(), 4);
+        let array_u32_8 = array_type(Type::u32(), 8);
+        let array_bool_4 = array_type(Type::Bool, 4);
+
+        assert!(is_same_type_regardless_generics(&array_u32_4, &array_u32_4));
+        assert!(!is_same_type_regardless_generics(&array_u32_4, &array_u32_8));
+        assert!(!is_same_type_regardless_generics(&array_u32_4, &array_bool_4));
+
+        let tuple_u32 = Type::Tuple(vec![Type::u32()]);
+        let tuple_bool = Type::Tuple(vec![Type::Bool]);
+        assert!(!is_same_type_regardless_generics(&tuple_u32, &tuple_bool));
+
+        let function_u32 =
+            Type::Function(vec![Type::u32()], Box::new(Type::u32()), Box::new(Type::Unit), false);
+        let function_bool =
+            Type::Function(vec![Type::Bool], Box::new(Type::u32()), Box::new(Type::Unit), false);
+        assert!(!is_same_type_regardless_generics(&function_u32, &function_bool));
+    }
+
+    #[test]
+    fn references_still_compare_by_inner_type_for_visibility() {
+        let array = array_type(Type::u32(), 4);
+        let reference = Type::Reference(Box::new(array.clone()), false);
+
+        assert!(is_same_type_regardless_generics(&reference, &array));
+        assert!(is_same_type_regardless_generics(&array, &reference));
     }
 }

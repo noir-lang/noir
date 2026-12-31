@@ -383,6 +383,21 @@ impl<'a> Parser<'a> {
 
                 BlackBoxFuncCall::AES128Encrypt { inputs, iv, key, outputs }
             }
+            BlackBoxFunc::AES256Encrypt => {
+                let inputs = self.parse_blackbox_inputs(Keyword::Inputs)?;
+                self.eat_comma_or_error()?;
+                assert!(inputs.len() % 16 == 0, "input length must be a multiple of 16");
+
+                let iv = self.parse_blackbox_inputs_array::<16>(Keyword::Iv)?;
+                self.eat_comma_or_error()?;
+
+                let key = self.parse_blackbox_inputs_array::<32>(Keyword::Key)?;
+                self.eat_comma_or_error()?;
+
+                let outputs = self.parse_blackbox_outputs()?;
+
+                BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs }
+            }
             BlackBoxFunc::AND => {
                 let lhs = self.parse_blackbox_input(Keyword::Lhs)?;
                 self.eat_comma_or_error()?;

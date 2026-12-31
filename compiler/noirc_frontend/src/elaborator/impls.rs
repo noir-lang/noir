@@ -88,6 +88,7 @@ use crate::{
         },
         def_map::LocalModuleId,
     },
+    lint::Lint,
     node_interner::{FuncId, TraitId},
 };
 
@@ -115,19 +116,21 @@ impl Elaborator<'_> {
         impls: &mut [UnresolvedImpl],
         self_type: &UnresolvedType,
     ) {
-        let previous_local_module = self.replace_local_module(module);
+        self.in_local_module(module, |this| {
+            for unresolved_impl in impls {
+                this.check_generics_appear_in_types(&unresolved_impl.generics, &[self_type], &[]);
 
-        for unresolved_impl in impls {
-            self.check_generics_appear_in_types(&unresolved_impl.generics, &[self_type], &[]);
-
-            let location = unresolved_impl.object_type_location;
-            self.recover_generics(|this| {
-                let no_trait_id = None;
-                this.declare_methods_on_data_type(no_trait_id, &unresolved_impl.methods, location);
-            });
-        }
-
-        self.local_module = previous_local_module;
+                let location = unresolved_impl.object_type_location;
+                this.recover_generics(|this| {
+                    let no_trait_id = None;
+                    this.declare_methods_on_data_type(
+                        no_trait_id,
+                        &unresolved_impl.methods,
+                        location,
+                    );
+                });
+            }
+        });
     }
 
     /// Declares methods in the appropriate module and registers them in the interner.
@@ -181,7 +184,7 @@ impl Elaborator<'_> {
                 self.declare_methods(self_type, &function_ids);
 
                 for (_, method_id, method) in &functions.functions {
-                    if !method.def.attributes.has_allow("dead_code") {
+                    if !method.def.attributes.has_allow(Lint::DeadCode) {
                         let name = method.name_ident().clone();
                         self.usage_tracker.add_unused_impl_function(
                             *method_id,
@@ -194,10 +197,15 @@ impl Elaborator<'_> {
         // We can define methods on primitive types only if we're in the stdlib
         } else if trait_id.is_none() && *self_type != Type::Error {
             if self.crate_id.is_stdlib() {
-                // Trait impl methods are already declared in NodeInterner::add_trait_implementation
-                if trait_id.is_none() {
-                    self.declare_methods(self_type, &function_ids);
-                }
+                // Within the stdlib, inherent impls are only expected on primitive types; the
+                // non-stdlib branch below rejects them for user crates. Assert that invariant so a
+                // stdlib impl on a non-primitive type surfaces as an internal error rather than
+                // silently registering methods.
+                debug_assert!(
+                    self_type.is_primitive(),
+                    "stdlib inherent impl on non-primitive type: {self_type}"
+                );
+                self.declare_methods(self_type, &function_ids);
             } else {
                 let is_primitive = self_type.is_primitive();
                 self.push_err(DefCollectorErrorKind::NonEnumNonStructTypeInImpl {

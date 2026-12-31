@@ -68,8 +68,9 @@ pub(crate) enum PathResolutionItem {
     TypeTraitFunction(Type, TraitId, FuncId),
     /// A function call on a primitive type, for example `u64::from(...)` or `u64::<A, B>::from(..)`.
     PrimitiveFunction(PrimitiveType, Option<Turbofish>, FuncId),
-    /// An associated constant accessed via `Type::CONSTANT` syntax, for example `Foo::N`.
-    TraitConstant(TypeId, TraitId, DefinitionId),
+    /// An associated constant accessed via `Type::CONSTANT` syntax, for example `Foo::N`, with
+    /// the type it is accessed through (`Foo<u8>` for `Foo::<u8>::N`).
+    TraitConstant(TypeId, Type, TraitId, DefinitionId),
 }
 
 impl PathResolutionItem {
@@ -146,7 +147,7 @@ impl PathResolutionItem {
                 let name = interner.function_name(func_id);
                 format!("function `{name}`")
             }
-            PathResolutionItem::TraitConstant(type_id, trait_id, def_id) => {
+            PathResolutionItem::TraitConstant(type_id, _, trait_id, def_id) => {
                 let datatype = interner.get_type(*type_id);
                 let datatype = datatype.borrow();
                 let trait_ = interner.get_trait(*trait_id);
@@ -235,7 +236,7 @@ pub struct TypedPath {
 
 impl TypedPath {
     /// Construct a [`PathKind::Plain`] from a number of segments.
-    pub fn plain(segments: Vec<TypedPathSegment>, location: Location) -> Self {
+    pub(crate) fn plain(segments: Vec<TypedPathSegment>, location: Location) -> Self {
         Self { segments, location, kind: PathKind::Plain, kind_location: location }
     }
 
@@ -243,31 +244,27 @@ impl TypedPath {
     ///
     /// Panics if there are no more segments in the path.
     #[tracing::instrument(level = "trace", skip_all)]
-    pub fn pop(&mut self) -> TypedPathSegment {
+    pub(crate) fn pop(&mut self) -> TypedPathSegment {
         self.segments.pop().unwrap()
     }
 
     /// Construct a [`PathKind::Plain`] from a single identifier name.
-    pub fn from_single(name: String, location: Location) -> TypedPath {
+    pub(crate) fn from_single(name: String, location: Location) -> TypedPath {
         let segment = Ident::from(Located::from(location, name));
         TypedPath::from_ident(segment)
     }
 
     /// Construct a [`PathKind::Plain`] from a single identifier segment.
-    pub fn from_ident(name: Ident) -> TypedPath {
+    pub(crate) fn from_ident(name: Ident) -> TypedPath {
         let location = name.location();
         let segment = TypedPathSegment::without_generics(name, location);
         TypedPath::plain(vec![segment], location)
     }
 
-    pub fn span(&self) -> Span {
-        self.location.span
-    }
-
     /// Returns a clone of the last segment.
     ///
     /// Panics if there are no segments in the path.
-    pub fn last_segment(&self) -> TypedPathSegment {
+    pub(crate) fn last_segment(&self) -> TypedPathSegment {
         assert!(!self.segments.is_empty());
         self.segments.last().unwrap().clone()
     }
@@ -275,27 +272,27 @@ impl TypedPath {
     /// The [Ident] of the last segment.
     ///
     /// Panics if there are no segments in the path.
-    pub fn last_ident(&self) -> Ident {
+    pub(crate) fn last_ident(&self) -> Ident {
         self.last_segment().ident
     }
 
     /// The name of the [Ident] in the first segment.
     ///
     /// Returns `None` if there are no segments in the path.
-    pub fn first_name(&self) -> Option<&str> {
+    pub(crate) fn first_name(&self) -> Option<&str> {
         self.segments.first().map(|segment| segment.ident.as_str())
     }
 
     /// The name of the [Ident] in the last segment.
     ///
     /// Panics if there are no segments in the path.
-    pub fn last_name(&self) -> &str {
+    pub(crate) fn last_name(&self) -> &str {
         assert!(!self.segments.is_empty());
         self.segments.last().unwrap().ident.as_str()
     }
 
     /// Returns `Some` if the [`TypedPath`] consists of a single [`PathKind::Plain`] segment, otherwise `None`.
-    pub fn as_single_segment(&self) -> Option<&TypedPathSegment> {
+    pub(crate) fn as_single_segment(&self) -> Option<&TypedPathSegment> {
         if self.kind == PathKind::Plain && self.segments.len() == 1 {
             self.segments.first()
         } else {
@@ -336,7 +333,7 @@ impl TypedPathSegment {
     /// ```
     ///
     /// Returns an empty [Span] at the end of `foo` if there's no turbofish.
-    pub fn turbofish_span(&self) -> Span {
+    pub(crate) fn turbofish_span(&self) -> Span {
         if self.ident.location().file == self.location.file {
             // The `location` contains both the `ident` and the potential turbofish.
             Span::from(self.ident.span().end()..self.location.span.end())
@@ -348,12 +345,12 @@ impl TypedPathSegment {
     /// [Location] of any turbofish in the segment.
     ///
     /// The [Span] will be empty if there was no turbofish.
-    pub fn turbofish_location(&self) -> Location {
+    pub(crate) fn turbofish_location(&self) -> Location {
         Location::new(self.turbofish_span(), self.location.file)
     }
 
     /// Returns the turbofish if there are generics in the path.
-    pub fn turbofish(&self) -> Option<Turbofish> {
+    pub(crate) fn turbofish(&self) -> Option<Turbofish> {
         self.generics.as_ref().map(|generics| Turbofish {
             location: self.turbofish_location(),
             generics: generics.clone(),
@@ -443,27 +440,42 @@ impl Elaborator<'_> {
         let mut starting_module = self.module_id();
         let mut intermediate_item = IntermediatePathResolutionItem::Module;
 
+        // The self type of a `Self::item` path, kept to report what `item` failed to name.
+        let mut self_type = None;
+
         if path.kind == PathKind::Plain
             && path.first_name() == Some(SELF_TYPE_NAME)
-            && let Some(Type::DataType(datatype, _)) = &self.self_type
+            && let Some(id) = self.item.impl_context.self_data_type_id()
         {
-            let datatype = datatype.borrow();
             if path.segments.len() == 1 {
                 return Ok(PathResolution {
-                    item: PathResolutionItem::Type(datatype.id),
+                    item: PathResolutionItem::Type(id),
                     errors: Vec::new(),
                 });
             }
 
-            starting_module = datatype.id.module_id();
+            self_type = self.item.impl_context.self_type().cloned();
+            starting_module = id.module_id();
             path.segments.remove(0);
             intermediate_item = IntermediatePathResolutionItem::SelfType;
         }
 
         let turbofished_leaf =
             path.segments.last().filter(|segment| segment.generics.is_some()).cloned();
+        // The item named directly on `Self`, once the `Self` segment has been stripped.
+        let self_item = self_type.is_some().then(|| path.segments[0].ident.clone());
         let result =
             self.resolve_path_in_module(path, starting_module, intermediate_item, target, mode);
+        let result = match (result, self_type) {
+            // `Self::item` where `item` is not in the self type's module: say that `item` is not
+            // an associated item of the self type rather than that some name did not resolve.
+            (Err(PathResolutionError::Unresolved(ident)), Some(self_type))
+                if self_item.as_ref().is_some_and(|item| item.location() == ident.location()) =>
+            {
+                Err(self.unresolved_associated_item_error(&self_type, &ident))
+            }
+            (result, _) => result,
+        };
         Self::check_leaf_turbofish(result, turbofished_leaf.as_ref())
     }
 
@@ -644,9 +656,7 @@ impl Elaborator<'_> {
             });
         }
 
-        // The module to use for visibility check.
-        // Use the caller's module if set, else the module the lookup started in.
-        let visibility_module = self.caller_module.unwrap_or(self.module_id());
+        let visibility_module = self.visibility_module();
 
         // The first segment's visibility is computed with the same module the rest of
         // the path's visibility is checked against (`visibility_module`). When resolving on behalf
@@ -863,8 +873,7 @@ impl Elaborator<'_> {
         mode: PathResolutionMode,
         errors: &mut Vec<PathResolutionError>,
     ) -> PathResolutionItem {
-        // Use the caller's module if set, else the module the lookup started in.
-        let visibility_module = self.caller_module.unwrap_or(self.module_id());
+        let visibility_module = self.visibility_module();
         self.mark_segment(mode, current_module_id, &path.last_ident(), scope.id.namespace());
         self.per_ns_item_to_path_resolution_item(
             path,
@@ -1033,12 +1042,33 @@ impl Elaborator<'_> {
         if let Some(result) = self.try_resolve_trait_constant(type_id, self_type, ident) {
             return result;
         }
-        // Not an associated constant. If a trait defines an associated item with this name, point
-        // the user at it rather than reporting a bare "could not resolve".
+        Err(self.unresolved_associated_item_error(self_type, ident))
+    }
+
+    /// The error for a `Type::item` path whose `item` names nothing on `Type`. If a trait defines
+    /// an associated item with this name, point the user at it; otherwise report that `item` is not
+    /// an associated item at all, noting when it is a field (the common mistake is reaching for a
+    /// struct field through `Type::field`).
+    fn unresolved_associated_item_error(
+        &self,
+        self_type: &Type,
+        ident: &Ident,
+    ) -> PathResolutionError {
         if let Some(error) = self.resolve_associated_item_diagnostic(self_type, ident) {
-            return Err(error);
+            return error;
         }
-        Err(PathResolutionError::Unresolved(ident.clone()))
+        let is_field = match self_type.follow_bindings() {
+            Type::DataType(datatype, _) => datatype
+                .borrow()
+                .field_names()
+                .is_some_and(|names| names.iter().any(|name| name.as_str() == ident.as_str())),
+            _ => false,
+        };
+        PathResolutionError::NoSuchAssociatedItem {
+            ident: ident.clone(),
+            type_name: self_type.to_string(),
+            is_field,
+        }
     }
 
     /// Try to resolve an identifier as a trait associated constant (e.g., `Foo::N`) on `self_type`
@@ -1078,7 +1108,8 @@ impl Elaborator<'_> {
             1 => {
                 // Exactly one matching constant with trait in scope
                 let (def_id, trait_id, _impl_id) = in_scope[0];
-                Some(Ok(PathResolutionItem::TraitConstant(type_id, *trait_id, *def_id)))
+                let self_type = self_type.clone();
+                Some(Ok(PathResolutionItem::TraitConstant(type_id, self_type, *trait_id, *def_id)))
             }
             _ => {
                 // Multiple matching constants - ambiguous. If all candidates are from the

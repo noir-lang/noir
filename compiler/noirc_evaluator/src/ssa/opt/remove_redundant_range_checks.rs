@@ -42,7 +42,7 @@ use crate::ssa::{
     ir::{
         cfg::ControlFlowGraph,
         dfg::DataFlowGraph,
-        dom::DominatorTree,
+        dom::{DominanceQueries, DominatorTree},
         function::Function,
         instruction::{Binary, BinaryOp, Instruction},
         post_order::PostOrder,
@@ -69,7 +69,8 @@ impl Function {
     fn remove_redundant_range_checks(&mut self) {
         let cfg = ControlFlowGraph::with_function(self);
         let post_order = PostOrder::with_cfg(&cfg);
-        let dom_tree = DominatorTree::with_cfg_and_post_order(&cfg, &post_order);
+        let dom_tree =
+            DominatorTree::with_cfg_and_post_order(&cfg, &post_order, DominanceQueries::Enabled);
 
         // Keeps the smallest exclusive upper bound proven for each value by a
         // dominating instruction: `value < bound`.

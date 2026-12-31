@@ -1,6 +1,7 @@
 use std::hash::BuildHasher;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use fm::FileManager;
@@ -117,7 +118,7 @@ fn watch_workspace(
 pub fn parse_workspace(
     workspace: &Workspace,
     debug_compile_stdin: Option<String>,
-) -> (FileManager, ParsedFiles) {
+) -> (Arc<FileManager>, Arc<ParsedFiles>) {
     let mut file_manager = workspace.new_file_manager();
 
     if let Some(main_nr) = debug_compile_stdin {
@@ -126,7 +127,8 @@ pub fn parse_workspace(
         insert_all_files_for_workspace_into_file_manager(workspace, &mut file_manager);
     }
 
-    let parsed_files = parse_all(&file_manager);
+    let parsed_files = Arc::new(parse_all(&file_manager));
+    let file_manager = Arc::new(file_manager);
     (file_manager, parsed_files)
 }
 
@@ -164,8 +166,8 @@ pub fn compile_workspace_full(
 /// Compile binary and contract packages.
 /// Returns the merged warnings or errors.
 fn compile_workspace(
-    file_manager: &FileManager,
-    parsed_files: &ParsedFiles,
+    file_manager: &Arc<FileManager>,
+    parsed_files: &Arc<ParsedFiles>,
     workspace: &Workspace,
     compile_options: &CompileOptions,
 ) -> Result<CompilationResult<()>, CliError> {
@@ -175,17 +177,29 @@ fn compile_workspace(
         .cloned()
         .partition(|package| package.is_binary());
 
-    // Compile all of the packages in parallel.
-    let program_warnings_or_errors: CompilationResult<()> =
-        compile_programs(file_manager, parsed_files, workspace, &binary_packages, compile_options)?;
+    if binary_packages.is_empty() && contract_packages.is_empty() {
+        return Ok(Ok(((), Vec::new())));
+    }
 
-    let contract_warnings_or_errors: CompilationResult<()> = compile_contracts(
-        file_manager,
-        parsed_files,
-        &contract_packages,
-        compile_options,
-        &workspace.target_directory_path(),
-    )?;
+    // Programs and contracts compile on one pool, in parallel across packages.
+    let pool = compilation_pool();
+    let (program_warnings_or_errors, contract_warnings_or_errors) = pool.install(|| {
+        let programs = compile_programs(
+            file_manager,
+            parsed_files,
+            workspace,
+            &binary_packages,
+            compile_options,
+        )?;
+        let contracts = compile_contracts(
+            file_manager,
+            parsed_files,
+            &contract_packages,
+            compile_options,
+            &workspace.target_directory_path(),
+        )?;
+        Ok::<_, CliError>((programs, contracts))
+    })?;
 
     let result = match (program_warnings_or_errors, contract_warnings_or_errors) {
         (Ok((_, program_warnings)), Ok((_, contract_warnings))) => {
@@ -202,8 +216,8 @@ fn compile_workspace(
 
 /// Compile the given binary packages in the workspace.
 fn compile_programs(
-    file_manager: &FileManager,
-    parsed_files: &ParsedFiles,
+    file_manager: &Arc<FileManager>,
+    parsed_files: &Arc<ParsedFiles>,
     workspace: &Workspace,
     binary_packages: &[Package],
     compile_options: &CompileOptions,
@@ -259,26 +273,29 @@ fn compile_programs(
         }
     };
 
-    // Configure a thread pool with a larger stack size to prevent overflowing stack in large programs.
-    // Default is 2MB. Limit threads to the number of packages we actually need to compile.
-    let num_threads = rayon::current_num_threads().min(binary_packages.len()).max(1);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .stack_size(4 * 1024 * 1024)
-        .build()
-        .unwrap();
-    let program_results = pool.install(|| {
-        binary_packages.par_iter().map(compile_package).collect::<Result<Vec<_>, _>>()
-    })?;
+    let program_results =
+        binary_packages.par_iter().map(compile_package).collect::<Result<Vec<_>, _>>()?;
 
     // Collate any warnings/errors which were encountered during compilation.
     Ok(collect_errors(program_results).map(|(_, warnings)| ((), warnings)))
 }
 
+/// The thread pool `nargo compile` compiles a workspace's programs and contracts on.
+///
+/// The pool is not sized by the number of packages: compiler passes such as DIE and the
+/// underconstrained value checks parallelize over the pool they run on, so even a single
+/// package uses every available thread. `RAYON_NUM_THREADS` limits it.
+fn compilation_pool() -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new()
+        .stack_size(nargo::compilation_stack_size())
+        .build()
+        .expect("failed to build the compilation thread pool")
+}
+
 /// Compile the given contracts in the workspace.
 fn compile_contracts(
-    file_manager: &FileManager,
-    parsed_files: &ParsedFiles,
+    file_manager: &Arc<FileManager>,
+    parsed_files: &Arc<ParsedFiles>,
     contract_packages: &[Package],
     compile_options: &CompileOptions,
     target_dir: &Path,

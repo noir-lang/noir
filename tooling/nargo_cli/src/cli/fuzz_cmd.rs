@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::{io::Write, path::PathBuf};
 
 use acvm::{BlackBoxFunctionSolver, FieldElement};
@@ -94,16 +95,15 @@ impl WorkspaceCommand for FuzzCommand {
 fn list_harnesses_command(
     args: FuzzCommand,
     workspace: Workspace,
-    file_manager: &FileManager,
-    parsed_files: &ParsedFiles,
+    file_manager: &Arc<FileManager>,
+    parsed_files: &Arc<ParsedFiles>,
     pattern: &FunctionNameMatch,
 ) -> Result<(), CliError> {
-    // Configure a thread pool with a larger stack size to prevent overflowing stack in large programs.
-    // Default is 2MB. Limit threads to the number of packages we actually need to compile.
+    // Limit threads to the number of packages we actually need to compile.
     let num_threads = rayon::current_num_threads().min(workspace.members.len()).max(1);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
-        .stack_size(4 * 1024 * 1024)
+        .stack_size(nargo::compilation_stack_size())
         .build()
         .unwrap();
     let all_harnesses_by_package: Vec<(CrateName, Vec<String>)> = pool
@@ -143,7 +143,8 @@ fn list_harnesses_command(
 pub(crate) fn run(args: FuzzCommand, workspace: Workspace) -> Result<(), CliError> {
     let mut file_manager = workspace.new_file_manager();
     insert_all_files_for_workspace_into_file_manager(&workspace, &mut file_manager);
-    let parsed_files = parse_all(&file_manager);
+    let parsed_files = Arc::new(parse_all(&file_manager));
+    let file_manager = Arc::new(file_manager);
 
     let pattern = match &args.fuzzing_harness_name {
         Some(name) => {
@@ -227,8 +228,8 @@ pub(crate) fn run(args: FuzzCommand, workspace: Workspace) -> Result<(), CliErro
 }
 
 fn list_harnesses(
-    file_manager: &FileManager,
-    parsed_files: &ParsedFiles,
+    file_manager: &Arc<FileManager>,
+    parsed_files: &Arc<ParsedFiles>,
     package: &Package,
     fn_name: &FunctionNameMatch,
     compile_options: &CompileOptions,
@@ -245,8 +246,8 @@ fn list_harnesses(
 
 #[allow(clippy::too_many_arguments)]
 fn run_fuzzers<S: BlackBoxFunctionSolver<FieldElement> + Default>(
-    file_manager: &FileManager,
-    parsed_files: &ParsedFiles,
+    file_manager: &Arc<FileManager>,
+    parsed_files: &Arc<ParsedFiles>,
     package: &Package,
     fn_name: &FunctionNameMatch,
     show_output: bool,
@@ -298,8 +299,8 @@ fn run_fuzzers<S: BlackBoxFunctionSolver<FieldElement> + Default>(
 
 #[allow(clippy::too_many_arguments)]
 fn run_fuzzing_harness<S: BlackBoxFunctionSolver<FieldElement> + Default>(
-    file_manager: &FileManager,
-    parsed_files: &ParsedFiles,
+    file_manager: &Arc<FileManager>,
+    parsed_files: &Arc<ParsedFiles>,
     package: &Package,
     fn_name: &str,
     show_output: bool,
@@ -313,19 +314,22 @@ fn run_fuzzing_harness<S: BlackBoxFunctionSolver<FieldElement> + Default>(
     // This is really hacky but we can't share `Context` or `S` across threads.
     // We then need to construct a separate copy for each test.
 
-    let (mut context, crate_id) = prepare_package(file_manager, parsed_files, package);
-    check_crate(&mut context, crate_id, compile_options)
-        .expect("Any errors should have occurred when collecting fuzzing harnesses");
+    let (context, crate_id) = prepare_package(file_manager, parsed_files, package);
+    let (context, result) = check_crate(context, crate_id, compile_options);
+    result.expect("Any errors should have occurred when collecting fuzzing harnesses");
 
     let pattern = FunctionNameMatch::Exact(vec![fn_name.to_string()]);
     let fuzzing_harnesses =
         context.get_all_fuzzing_harnesses_in_crate_matching(&crate_id, &pattern);
     let (_, fuzzing_harness) = fuzzing_harnesses.first().expect("Fuzzing harness should exist");
 
+    let output_sink: Box<dyn Write> =
+        if show_output { Box::new(std::io::stdout()) } else { Box::new(std::io::empty()) };
     nargo::ops::run_fuzzing_harness::<S, _, _>(
-        &mut context,
+        &context,
         fuzzing_harness,
         show_output,
+        output_sink,
         package_name.clone(),
         compile_options,
         fuzz_folder_config,
@@ -344,14 +348,14 @@ fn run_fuzzing_harness<S: BlackBoxFunctionSolver<FieldElement> + Default>(
 }
 
 fn get_fuzzing_harnesses_in_package(
-    file_manager: &FileManager,
-    parsed_files: &ParsedFiles,
+    file_manager: &Arc<FileManager>,
+    parsed_files: &Arc<ParsedFiles>,
     package: &Package,
     fn_name: &FunctionNameMatch,
     options: &CompileOptions,
 ) -> Result<Vec<String>, CliError> {
-    let (mut context, crate_id) = prepare_package(file_manager, parsed_files, package);
-    check_crate_and_report_errors(&mut context, crate_id, options)?;
+    let (context, crate_id) = prepare_package(file_manager, parsed_files, package);
+    let context = check_crate_and_report_errors(context, crate_id, options)?;
 
     Ok(context
         .get_all_fuzzing_harnesses_in_crate_matching(&crate_id, fn_name)

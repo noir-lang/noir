@@ -6,6 +6,7 @@
 
 mod alias_analysis;
 mod array_get;
+mod array_initialization;
 mod array_set;
 mod array_set_window_optimization;
 mod as_vector_length;
@@ -37,7 +38,6 @@ mod mutable_array_set;
 mod normalize_value_ids;
 mod preprocess_fns;
 pub(crate) mod pure;
-mod rc;
 mod remove_bit_shifts;
 mod remove_enable_side_effects;
 mod remove_if_else;
@@ -49,6 +49,7 @@ mod remove_unreachable_instructions;
 mod remove_unused_instructions;
 mod simple_optimization;
 mod simplify_cfg;
+mod trivial_conditional;
 mod unrolling;
 
 pub(crate) use array_get::{
@@ -156,6 +157,13 @@ macro_rules! assert_ssa_snapshot {
 pub(crate) fn assert_ssa_does_not_change(src: &str, pass: impl FnOnce(Ssa) -> Ssa) {
     let ssa = Ssa::from_str(src).unwrap();
     let ssa = pass(ssa);
+    assert_normalized_ssa_equals(ssa, src);
+}
+
+/// Assert that parsing the given SSA with instruction simplification enabled leaves it unchanged.
+#[cfg(test)]
+pub(crate) fn assert_ssa_does_not_change_after_simplifying(src: &str) {
+    let ssa = Ssa::from_str_simplifying(src).unwrap();
     assert_normalized_ssa_equals(ssa, src);
 }
 

@@ -44,7 +44,6 @@ impl Formatter<'_> {
                     self.write_line();
                 }
                 Token::BlockComment(comment, Some(DocStyle::Outer)) => {
-                    let comment = comment.clone();
                     self.write_indentation();
                     self.write_block_comment(&comment, "/**");
                     self.write_line();
@@ -358,6 +357,29 @@ fn bar() {}
 fn bar() {}
 ";
         assert_format_wrapping_comments(src, expected, 80);
+    }
+
+    #[test]
+    fn formats_noir_code_in_noir_tagged_fence_with_attributes() {
+        for info in ["noir ignore", "noir,should_fail"] {
+            let src = format!(
+                "/// ```{info}
+/// fn   foo()   {{  1  }}
+/// ```
+fn bar() {{}}
+"
+            );
+            let expected = format!(
+                "/// ```{info}
+/// fn foo() {{
+///     1
+/// }}
+/// ```
+fn bar() {{}}
+"
+            );
+            assert_format_wrapping_comments(&src, &expected, 80);
+        }
     }
 
     #[test]
