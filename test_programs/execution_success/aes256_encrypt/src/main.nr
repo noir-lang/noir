@@ -1,0 +1,39 @@
+unconstrained fn decode_ascii(ascii: u8) -> u8 {
+    if ascii < 58 {
+        ascii - 48
+    } else if ascii < 71 {
+        ascii - 55
+    } else {
+        ascii - 87
+    }
+}
+
+unconstrained fn decode_hex<let N: u32, let M: u32>(s: str<N>) -> [u8; M] {
+    let mut result: [u8; M] = [0; M];
+    let as_bytes = s.as_bytes();
+    for i in 0..N {
+        if i % 2 != 0 {
+            continue;
+        }
+        result[i / 2] = decode_ascii(as_bytes[i]) * 16 + decode_ascii(as_bytes[i + 1]);
+    }
+    result
+}
+
+unconstrained fn cipher(plaintext: [u8; 12], iv: [u8; 16], key: [u8; 32]) -> [u8; 16] {
+    let result = std::aes256::aes256_encrypt(plaintext, iv, key);
+    result
+}
+
+fn main(inputs: str<12>, iv: str<16>, key: str<32>, output: str<32>) {
+    let result: [u8; 16] =
+        std::aes256::aes256_encrypt(inputs.as_bytes(), iv.as_bytes(), key.as_bytes());
+
+    // Safety: testing context
+    let output_bytes: [u8; 16] = unsafe { decode_hex(output) };
+    assert(result == output_bytes);
+
+    // Safety: testing context
+    let unconstrained_result = unsafe { cipher(inputs.as_bytes(), iv.as_bytes(), key.as_bytes()) };
+    assert(unconstrained_result == output_bytes);
+}

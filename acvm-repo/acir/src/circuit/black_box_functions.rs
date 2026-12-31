@@ -40,6 +40,8 @@ pub enum BlackBoxFunc {
     Poseidon2Permutation,
     /// More details can be found at [`crate::circuit::opcodes::BlackBoxFuncCall::Sha256Compression`]
     Sha256Compression,
+    /// More details can be found at [`crate::circuit::opcodes::BlackBoxFuncCall::AES256Encrypt`]
+    AES256Encrypt,
 }
 
 impl std::fmt::Display for BlackBoxFunc {
@@ -65,6 +67,7 @@ impl BlackBoxFunc {
             BlackBoxFunc::EcdsaSecp256r1 => "ecdsa_secp256r1",
             BlackBoxFunc::Poseidon2Permutation => "poseidon2_permutation",
             BlackBoxFunc::Sha256Compression => "sha256_compression",
+            BlackBoxFunc::AES256Encrypt => "aes256_encrypt",
         }
     }
 
@@ -84,6 +87,7 @@ impl BlackBoxFunc {
             "recursive_aggregation" => Some(BlackBoxFunc::RecursiveAggregation),
             "poseidon2_permutation" => Some(BlackBoxFunc::Poseidon2Permutation),
             "sha256_compression" => Some(BlackBoxFunc::Sha256Compression),
+            "aes256_encrypt" => Some(BlackBoxFunc::AES256Encrypt),
             _ => None,
         }
     }
@@ -98,6 +102,7 @@ impl BlackBoxFunc {
             | BlackBoxFunc::RANGE => true,
 
             BlackBoxFunc::AES128Encrypt
+            | BlackBoxFunc::AES256Encrypt
             | BlackBoxFunc::AND
             | BlackBoxFunc::XOR
             | BlackBoxFunc::Blake2s
@@ -117,7 +122,10 @@ impl BlackBoxFunc {
 
             // All of the hash/cipher methods will take in a
             // variable number of inputs.
-            BlackBoxFunc::AES128Encrypt | BlackBoxFunc::Blake2s | BlackBoxFunc::Blake3 => None,
+            BlackBoxFunc::AES128Encrypt
+            | BlackBoxFunc::AES256Encrypt
+            | BlackBoxFunc::Blake2s
+            | BlackBoxFunc::Blake3 => None,
 
             BlackBoxFunc::Keccakf1600 => Some(25),
             // The permutation takes a fixed number of inputs, but the inputs length depends on the proving system implementation.
@@ -175,7 +183,7 @@ impl BlackBoxFunc {
             BlackBoxFunc::RecursiveAggregation => Some(0),
 
             // AES encryption returns a variable number of outputs
-            BlackBoxFunc::AES128Encrypt => None,
+            BlackBoxFunc::AES128Encrypt | BlackBoxFunc::AES256Encrypt => None,
         }
     }
 }

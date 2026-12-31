@@ -230,6 +230,18 @@ fn aes128_encrypt() {
 }
 
 #[test]
+fn aes256_encrypt() {
+    // Layout: inputs (16 bytes w0-w15), iv (16 bytes w16-w31), key (32 bytes w32-w63), outputs (16 bytes w64-w79)
+    let src = "
+    private parameters: [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16, w17, w18, w19, w20, w21, w22, w23, w24, w25, w26, w27, w28, w29, w30, w31]
+    public parameters: [w32, w33, w34, w35, w36, w37, w38, w39, w40, w41, w42, w43, w44, w45, w46, w47, w48, w49, w50, w51, w52, w53, w54, w55, w56, w57, w58, w59, w60, w61, w62, w63]
+    return values: []
+    BLACKBOX::AES256_ENCRYPT inputs: [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15], iv: [w16, w17, w18, w19, w20, w21, w22, w23, w24, w25, w26, w27, w28, w29, w30, w31], key: [w32, w33, w34, w35, w36, w37, w38, w39, w40, w41, w42, w43, w44, w45, w46, w47, w48, w49, w50, w51, w52, w53, w54, w55, w56, w57, w58, w59, w60, w61, w62, w63], outputs: [w64, w65, w66, w67, w68, w69, w70, w71, w72, w73, w74, w75, w76, w77, w78, w79]
+    ";
+    assert_circuit_roundtrip(src);
+}
+
+#[test]
 fn blake2s() {
     let src = "
     private parameters: [w0, w1, w2, w3, w4]

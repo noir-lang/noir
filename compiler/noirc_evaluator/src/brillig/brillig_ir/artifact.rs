@@ -70,6 +70,11 @@ pub struct BrilligArtifact<F> {
     unresolved_jumps: Vec<(JumpInstructionPosition, UnresolvedJumpLocation)>,
     /// A map of labels to their position in byte code.
     pub(crate) labels: HashMap<Label, OpcodeLocation>,
+    /// The keys of [`Self::labels`] in the order they were placed.
+    ///
+    /// Labels are only ever placed at the next opcode, so their positions are non-decreasing in
+    /// this order, and the labels at any given position are a contiguous run of it.
+    labels_in_placement_order: Vec<Label>,
     /// Set of labels which are external to the bytecode.
     ///
     /// This will most commonly contain the labels of functions
@@ -151,7 +156,7 @@ impl<F: std::fmt::Display> std::fmt::Display for BrilligArtifact<F> {
             });
             let labels =
                 labels_by_loc.get(&index).map(|labels| vecmap(labels, short_label).join(", "));
-            destination.or(labels).map(|s| format!(" // {s}")).unwrap_or_default()
+            destination.or(labels).map_or_default(|s| format!(" // {s}"))
         };
 
         writeln!(f, "fn {}", self.name)?;
@@ -320,6 +325,8 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
             let old_value = self.labels.insert(label_id.clone(), position_in_bytecode + offset);
             assert!(old_value.is_none(), "overwriting label {label_id} {old_value:?}");
         }
+        // Every label of `obj` is at or after `offset`, which is past every label of `self`.
+        self.labels_in_placement_order.extend(obj.labels_in_placement_order.iter().cloned());
 
         for (position_in_bytecode, label_id) in &obj.unresolved_external_call_labels {
             self.unresolved_external_call_labels
@@ -353,6 +360,54 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
         self.unresolved_jumps.push((self.index_of_next_opcode(), destination));
         self.push_opcode(jmp_instruction);
     }
+
+    /// Removes trailing jumps whose destination is the next opcode, given that `label` is
+    /// about to be placed there.
+    ///
+    /// A `Jump` or `JumpIf` to the next opcode continues there whichever way it goes, so it can
+    /// be dropped. Its destination is the next opcode if it is `label` itself, or a label that
+    /// is already placed at the next opcode (that of a context which emitted no opcodes).
+    /// Removing one jump can make the jump before it target the next opcode, so this repeats
+    /// until the last opcode is not such a jump.
+    pub(crate) fn remove_trailing_jumps_to(&mut self, label: &Label) {
+        while let Some(jump_position) = self.trailing_jump_to_next_opcode(label) {
+            self.remove_trailing_jump(jump_position);
+        }
+    }
+
+    /// The position of the last opcode, if it is a jump to `label` or to a label placed at the
+    /// next opcode.
+    fn trailing_jump_to_next_opcode(&self, label: &Label) -> Option<OpcodeLocation> {
+        let next_opcode = self.index_of_next_opcode();
+        let (jump_position, destination) = self.unresolved_jumps.last()?;
+        let is_last_opcode = *jump_position + 1 == next_opcode;
+        let targets_next_opcode =
+            destination == label || self.labels.get(destination) == Some(&next_opcode);
+        (is_last_opcode && targets_next_opcode).then_some(*jump_position)
+    }
+
+    /// Removes the jump at `jump_position`, which must be the last opcode, along with the
+    /// bookkeeping [`Self::add_unresolved_jump`] and [`Self::push_opcode`] recorded for it.
+    ///
+    /// Labels placed after the jump mark the next opcode, which is then at `jump_position`,
+    /// so they are moved there. They are the last labels placed, so only those are visited.
+    fn remove_trailing_jump(&mut self, jump_position: OpcodeLocation) {
+        let next_opcode = self.index_of_next_opcode();
+        assert_eq!(jump_position + 1, next_opcode, "only the last opcode can be removed");
+        assert!(Self::is_jmp_instruction(&self.byte_code[jump_position]));
+
+        self.unresolved_jumps.pop();
+        self.byte_code.pop();
+        self.locations.remove(&jump_position);
+        for label in self.labels_in_placement_order.iter().rev() {
+            let position = self.labels.get_mut(label).expect("every placed label has a position");
+            if *position != next_opcode {
+                break;
+            }
+            *position = jump_position;
+        }
+    }
+
     /// Adds a unresolved external call that will be fixed once linking has been done.
     pub(crate) fn add_unresolved_external_call(
         &mut self,
@@ -373,9 +428,9 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
         matches!(instruction, BrilligOpcode::JumpIf { .. } | BrilligOpcode::Jump { .. })
     }
 
-    /// Adds a label in the bytecode to specify where this block's
-    /// opcodes will start.
-    pub(crate) fn add_label_at_position(&mut self, label: Label, position: OpcodeLocation) {
+    /// Adds a label at the next opcode, to specify where a block's opcodes will start.
+    pub(crate) fn add_label_at_next_opcode(&mut self, label: Label) {
+        let position = self.index_of_next_opcode();
         match self.labels.entry(label) {
             Entry::Occupied(entry) => {
                 panic!(
@@ -385,6 +440,7 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
                 );
             }
             Entry::Vacant(entry) => {
+                self.labels_in_placement_order.push(entry.key().clone());
                 entry.insert(position);
             }
         }
@@ -392,7 +448,7 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
 
     /// Returns the index of the next opcode.
     ///
-    /// This is useful for labelling regions of code
+    /// This is useful for labeling regions of code
     /// before we start generating the opcodes for the region.
     pub(crate) fn index_of_next_opcode(&self) -> OpcodeLocation {
         self.byte_code.len()
@@ -462,6 +518,7 @@ impl<F: Clone + std::fmt::Debug> BrilligArtifact<F> {
 
     #[cfg(test)]
     pub(crate) fn take_labels(&mut self) -> HashMap<Label, usize> {
+        self.labels_in_placement_order.clear();
         std::mem::take(&mut self.labels)
     }
 }

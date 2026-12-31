@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    future::{self, Future},
     ops::Deref,
 };
 
@@ -65,8 +64,8 @@ mod tests;
 pub(crate) fn on_completion_request(
     state: &mut LspState,
     params: CompletionParams,
-) -> impl Future<Output = Result<Option<CompletionResponse>, ResponseError>> + use<> {
-    let result = process_request(state, params.text_document_position.clone(), |args| {
+) -> Result<Option<CompletionResponse>, ResponseError> {
+    process_request(state, params.text_document_position.clone(), |args| {
         let file_id = args.location.file;
         let byte_index = utils::position_to_byte_index(
             args.files,
@@ -90,8 +89,7 @@ pub(crate) fn on_completion_request(
             args.interner,
         );
         finder.find(&parsed_module)
-    });
-    future::ready(result)
+    })
 }
 
 struct NodeFinder<'a> {
@@ -310,16 +308,11 @@ impl<'a> NodeFinder<'a> {
             in_the_middle = true;
         }
 
-        let prefix;
-        let at_root;
-
-        if after_colons {
-            prefix = String::new();
-            at_root = false;
+        let (prefix, at_root) = if after_colons {
+            (String::new(), false)
         } else {
-            prefix = idents.pop().unwrap().to_string();
-            at_root = idents.is_empty();
-        }
+            (idents.pop().unwrap().to_string(), idents.is_empty())
+        };
 
         let prefix = prefix.to_case(Case::Snake);
 
@@ -644,7 +637,7 @@ impl<'a> NodeFinder<'a> {
                 self.complete_tuple_fields(types, self_prefix);
             }
             Type::TypeVariable(var) | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
-                if let TypeBinding::Bound(typ) = &*var.borrow() {
+                if let TypeBinding::Bound(typ) = var.binding() {
                     return self.complete_type_fields_and_methods(
                         typ,
                         prefix,
@@ -1265,11 +1258,7 @@ impl Visitor for NodeFinder<'_> {
     }
 
     fn visit_parsed_module(&mut self, parsed_module: &ParsedModule) -> bool {
-        if self.try_complete_function_param_in_parsed_module(parsed_module) {
-            return false;
-        }
-
-        true
+        !self.try_complete_function_param_in_parsed_module(parsed_module)
     }
 
     fn visit_parsed_submodule(&mut self, parsed_sub_module: &ParsedSubModule, _span: Span) -> bool {
@@ -1444,11 +1433,7 @@ impl Visitor for NodeFinder<'_> {
     }
 
     fn visit_noir_trait(&mut self, trait_: &NoirTrait, _: Span) -> bool {
-        if self.try_complete_function_param_in_trait(trait_) {
-            return false;
-        }
-
-        true
+        !self.try_complete_function_param_in_trait(trait_)
     }
 
     fn visit_trait_item_function(
@@ -1982,7 +1967,7 @@ fn get_field_type(typ: &Type, name: &str) -> Option<Type> {
         }
         Type::Alias(alias_type, generics) => Some(alias_type.borrow().get_type(generics)),
         Type::TypeVariable(var) | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
-            match &*var.borrow() {
+            match var.binding() {
                 TypeBinding::Bound(typ) => get_field_type(typ, name),
                 TypeBinding::Unbound(..) => None,
             }
@@ -1999,7 +1984,7 @@ fn get_array_element_type(typ: Type) -> Option<Type> {
             get_array_element_type(typ)
         }
         Type::TypeVariable(var) | Type::NamedGeneric(NamedGeneric { type_var: var, .. }) => {
-            match &*var.borrow() {
+            match var.binding() {
                 TypeBinding::Bound(typ) => get_array_element_type(typ.clone()),
                 TypeBinding::Unbound(..) => None,
             }

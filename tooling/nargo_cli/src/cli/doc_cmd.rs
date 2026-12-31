@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::{collections::HashMap, fs};
 
 use clap::Args;
@@ -54,7 +55,8 @@ impl WorkspaceCommand for DocCommand {
 pub(crate) fn run(args: DocCommand, workspace: Workspace) -> Result<(), CliError> {
     let mut workspace_file_manager = workspace.new_file_manager();
     insert_all_files_for_workspace_into_file_manager(&workspace, &mut workspace_file_manager);
-    let parsed_files = parse_all(&workspace_file_manager);
+    let parsed_files = Arc::new(parse_all(&workspace_file_manager));
+    let workspace_file_manager = Arc::new(workspace_file_manager);
 
     let mut broken_links = Vec::new();
 
@@ -88,15 +90,16 @@ pub(crate) fn run(args: DocCommand, workspace: Workspace) -> Result<(), CliError
         args.compile_options.silence_warnings,
     );
 
+    if deny_warnings && !broken_links.is_empty() {
+        let msg = if broken_links.len() == 1 {
+            "Error: doc comments contain 1 broken link".to_string()
+        } else {
+            format!("Error: doc comments contain {} broken links", broken_links.len())
+        };
+        return Err(CliError::Generic(msg));
+    }
+
     if args.check {
-        if !broken_links.is_empty() {
-            let msg = if broken_links.len() == 1 {
-                "Error: doc comments contain 1 broken link".to_string()
-            } else {
-                format!("Error: doc comments contain {} broken links", broken_links.len())
-            };
-            return Err(CliError::Generic(msg));
-        }
         return Ok(());
     }
 
@@ -133,17 +136,17 @@ pub(crate) fn run(args: DocCommand, workspace: Workspace) -> Result<(), CliError
 /// its dependencies in a `HashMap` that maps a dependency's root file to
 /// its crate.
 fn package_crate(
-    file_manager: &FileManager,
-    parsed_files: &ParsedFiles,
+    file_manager: &Arc<FileManager>,
+    parsed_files: &Arc<ParsedFiles>,
     package: &Package,
     compile_options: &CompileOptions,
     item_id_to_converted_item: &mut HashMap<ItemId, ConvertedItem>,
     dependencies: &mut HashMap<String, Crate>,
     broken_links: &mut Vec<BrokenLink>,
 ) -> Result<Crate, CompileError> {
-    let (mut context, crate_id) = prepare_package(file_manager, parsed_files, package);
+    let (context, crate_id) = prepare_package(file_manager, parsed_files, package);
 
-    check_crate_and_report_errors(&mut context, crate_id, compile_options)?;
+    let context = check_crate_and_report_errors(context, crate_id, compile_options)?;
 
     // Process dependencies first so that if a create publicly re-exports an item
     // from a dependency, it will be found as a ConvertedItem.
@@ -221,7 +224,7 @@ fn collect_dependencies(
 
         if crate_id.is_stdlib() {
             let stdlib_toml: PackageConfig = toml::from_str(&stdlib_nargo_toml_source()).unwrap();
-            version = stdlib_toml.package.version.clone();
+            version = stdlib_toml.package.version;
         }
 
         let krate = Crate { name, version, root_module: module, root_file: root_file.clone() };

@@ -16,15 +16,18 @@ use iter_extended::vecmap;
 use noirc_errors::CustomDiagnostic;
 use noirc_errors::Location;
 
-use crate::hir::Context;
+use crate::graph::CrateId;
+use crate::hir::ParsedFiles;
+use crate::hir::comptime::ComptimeIo;
 use crate::hir::def_collector::dc_crate::CompilationError;
 use crate::hir::def_collector::dc_crate::DefCollector;
 use crate::hir::def_map::CrateDefMap;
 use crate::hir::def_map::ModuleData;
+use crate::hir::{CheckState, CheckedContext, Context};
 use crate::parser::{ItemKind, ParserErrorReason};
 use crate::token::SecondaryAttribute;
 use crate::{ParsedModule, parse_program};
-use fm::FileManager;
+use fm::{FileId, FileManager};
 
 use crate::monomorphization::{ast::Program, errors::MonomorphizationError, monomorphize};
 
@@ -76,7 +79,7 @@ pub fn get_monomorphized_with_options(
     src: &str,
     options: GetProgramOptions,
 ) -> Result<Program, MonomorphizationError> {
-    let (_parsed_module, mut context, errors) = get_program_with_options(src, options);
+    let (_parsed_module, context, errors) = get_program_with_options(src, options);
 
     let only_warnings = errors.iter().all(|err| !err.is_error());
     let has_defs = !context.def_maps.is_empty();
@@ -92,7 +95,7 @@ pub fn get_monomorphized_with_options(
         .get_main_function(context.root_crate_id())
         .unwrap_or_else(|| panic!("get_monomorphized: test program contains no 'main' function"));
 
-    monomorphize(main, &mut context.def_interner, context.file_manager.as_file_map(), false)
+    monomorphize(main, &context.def_interner, false)
 }
 
 pub(crate) fn has_parser_error(errors: &[CompilationError]) -> bool {
@@ -111,7 +114,7 @@ pub(crate) fn remove_experimental_warnings(errors: &mut Vec<CompilationError>) {
 /// Compile a program.
 ///
 /// The stdlib is not available for these snippets.
-pub fn get_program(src: &str) -> (ParsedModule, Context, Vec<CompilationError>) {
+pub fn get_program(src: &str) -> (ParsedModule, CheckedContext, Vec<CompilationError>) {
     get_program_with_options(src, GetProgramOptions::default())
 }
 
@@ -129,11 +132,11 @@ pub enum Expect {
 pub(crate) fn get_program_with_options(
     src: &str,
     options: GetProgramOptions,
-) -> (ParsedModule, Context<'static, 'static>, Vec<CompilationError>) {
+) -> (ParsedModule, CheckedContext, Vec<CompilationError>) {
     let root = Path::new("/");
     let mut fm = FileManager::new(root);
     let root_file_id = fm.add_file_with_source(Path::new("test_file"), src.to_string()).unwrap();
-    let mut context = Context::new(fm, Default::default());
+    let mut context = Context::new(fm, ParsedFiles::default());
 
     context.def_interner.populate_dummy_operator_traits();
     let root_crate_id = if options.root_and_stdlib {
@@ -147,42 +150,117 @@ pub(crate) fn get_program_with_options(
     remove_experimental_warnings(&mut errors);
 
     if options.allow_parser_errors || !has_parser_error(&errors) {
-        let inner_attributes: Vec<SecondaryAttribute> = program
-            .items
-            .iter()
-            .filter_map(|item| {
-                if let ItemKind::InnerAttribute(attribute) = &item.kind {
-                    Some(attribute.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let location = Location::new(Default::default(), root_file_id);
-        let root_module = ModuleData::new(
-            None,
-            None,
-            location,
-            Vec::new(),
-            inner_attributes,
-            false, // is contract
-            false, // is struct
-        );
-
-        let def_map = CrateDefMap::new(root_crate_id, root_module);
-
-        // Now we want to populate the CrateDefMap using the DefCollector
-        errors.extend(DefCollector::collect_crate_and_dependencies(
-            def_map,
+        errors.extend(collect_root_crate(
             &mut context,
-            program.clone().into_sorted(),
+            program.clone(),
             root_file_id,
+            root_crate_id,
             options.frontend_options,
         ));
     }
 
-    (program, context, errors)
+    (program, CheckedContext::assume_checked(context), errors)
+}
+
+/// Collects the definitions of the root crate parsed into `program`, along with its dependencies,
+/// returning any errors found.
+fn collect_root_crate(
+    context: &mut Context,
+    program: ParsedModule,
+    root_file_id: FileId,
+    root_crate_id: CrateId,
+    frontend_options: FrontendOptions,
+) -> Vec<CompilationError> {
+    let inner_attributes: Vec<SecondaryAttribute> = program
+        .items
+        .iter()
+        .filter_map(|item| {
+            if let ItemKind::InnerAttribute(attribute) = &item.kind {
+                Some(attribute.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let location = Location::new(Default::default(), root_file_id);
+    let root_module = ModuleData::new(
+        None,
+        None,
+        location,
+        Vec::new(),
+        inner_attributes,
+        false, // is contract
+        false, // is struct
+    );
+
+    let def_map = CrateDefMap::new(root_crate_id, root_module);
+
+    DefCollector::collect_crate_and_dependencies(
+        def_map,
+        context,
+        program.into_sorted(),
+        root_file_id,
+        frontend_options,
+        &mut ComptimeIo::stdout(),
+        &mut CheckState::default(),
+    )
+}
+
+/// Compile a root crate that depends on a *separate* crate whose source is `stdlib_src`.
+///
+/// The dependency is registered as the stdlib crate (named `std`) so that it is allowed to
+/// define inherent `impl`s on primitive/composite types such as `[T; N]` — something only the
+/// standard library may do. This lets tests exercise *cross-crate* visibility of composite
+/// primitive receiver methods, which a single-crate snippet (or the `root_and_stdlib` option)
+/// cannot express.
+///
+/// Returns the compilation errors of the whole crate graph.
+pub fn get_program_with_stdlib_dependency(
+    stdlib_src: &str,
+    root_src: &str,
+) -> Vec<CompilationError> {
+    let root = Path::new("/");
+    let mut fm = FileManager::new(root);
+    let stdlib_file_id =
+        fm.add_file_with_source(Path::new("std_lib"), stdlib_src.to_string()).unwrap();
+    let root_file_id =
+        fm.add_file_with_source(Path::new("test_file"), root_src.to_string()).unwrap();
+
+    // Both crates must be parsed up front: dependency crates are collected via
+    // `Context::parsed_file_results`, which expects their parse results to already be present.
+    let (stdlib_program, stdlib_parser_errors) = parse_program(stdlib_src, stdlib_file_id);
+    let (root_program, root_parser_errors) = parse_program(root_src, root_file_id);
+
+    let mut parsed_files = ParsedFiles::default();
+    parsed_files.insert(stdlib_file_id, (stdlib_program, stdlib_parser_errors));
+    parsed_files.insert(root_file_id, (root_program.clone(), root_parser_errors.clone()));
+
+    let mut context = Context::new(fm, parsed_files);
+    context.def_interner.populate_dummy_operator_traits();
+
+    let stdlib_crate_id = context.crate_graph.add_stdlib(stdlib_file_id);
+    let root_crate_id = context.crate_graph.add_crate_root(root_file_id);
+    context
+        .crate_graph
+        .add_dep(root_crate_id, "std".parse().unwrap(), stdlib_crate_id)
+        .expect("std dependency should not be cyclic");
+
+    let mut errors = vecmap(root_parser_errors, |e| e.into());
+    remove_experimental_warnings(&mut errors);
+
+    if !has_parser_error(&errors) {
+        // Collecting the root crate transitively collects its `std` dependency.
+        errors.extend(collect_root_crate(
+            &mut context,
+            root_program,
+            root_file_id,
+            root_crate_id,
+            GetProgramOptions::default().frontend_options,
+        ));
+    }
+
+    errors
 }
 
 /// These snippets can be used in conjunction with `get_program_with_stdlib`.

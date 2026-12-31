@@ -1,6 +1,6 @@
 use core::str;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::vec;
 
 use acvm::{AcirField, FieldElement};
@@ -20,6 +20,7 @@ use crate::ast::{
 use crate::elaborator::PrimitiveType;
 use crate::hir::def_collector::dc_crate::CompilationErrors;
 use crate::hir::resolution::errors::ResolverError;
+use crate::lint::Lint;
 use crate::node_interner::{DefinitionKind, ModuleAttributes, NodeInterner, ReferenceId, TypeId};
 use crate::token::{SecondaryAttribute, SecondaryAttributeKind, TestScope};
 use crate::usage_tracker::{UnusedItem, UsageTracker};
@@ -40,9 +41,9 @@ use super::{
     },
     errors::{DefCollectorErrorKind, DuplicateType},
 };
-use crate::hir::Context;
 use crate::hir::def_map::{CrateDefMap, LocalModuleId, MAIN_FUNCTION, ModuleData, ModuleId};
 use crate::hir::resolution::import::ImportDirective;
+use crate::hir::{CheckState, Context};
 use crate::hir_def::stmt::HirStatement;
 
 /// Given a module collect all definitions into `ModuleData`
@@ -60,6 +61,7 @@ struct ModCollector<'a> {
 /// and processing the file behind `mod foo;` declarations, as when a file is changed those
 /// modules should already exist and they don't need to be reprocessed (they are added as child modules
 /// to `module_id`, though).
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(level = "trace", skip_all)]
 pub fn collect_defs(
     def_collector: &mut DefCollector,
@@ -68,6 +70,7 @@ pub fn collect_defs(
     module_id: LocalModuleId,
     crate_id: CrateId,
     context: &mut Context,
+    state: &mut CheckState,
     reuse_existing_module_declarations: bool,
 ) -> CompilationErrors {
     let mut collector = ModCollector { def_collector, file_id, module_id };
@@ -77,6 +80,7 @@ pub fn collect_defs(
     for decl in ast.module_decls {
         errors.extend(collector.parse_module_declaration(
             context,
+            state,
             decl,
             crate_id,
             file_id,
@@ -87,6 +91,7 @@ pub fn collect_defs(
 
     errors.extend(collector.collect_submodules(
         context,
+        state,
         crate_id,
         module_id,
         ast.submodules,
@@ -265,7 +270,6 @@ impl ModCollector<'_> {
                 impl_id: None,
                 resolved_object_type: None,
                 resolved_generics: Vec::new(),
-                unresolved_associated_types: Vec::new(),
                 inherited_default_method_func_ids: Default::default(),
             };
 
@@ -454,7 +458,7 @@ impl ModCollector<'_> {
             let name = trait_definition.name.clone();
             let location = trait_definition.name.location();
             let has_allow_dead_code =
-                trait_definition.attributes.iter().any(|attr| attr.kind.is_allow("dead_code"));
+                trait_definition.attributes.iter().any(|attr| attr.kind.is_allow(Lint::DeadCode));
 
             desugar_generic_trait_bounds_and_reorder_where_clause(
                 &mut trait_definition.generics,
@@ -692,7 +696,7 @@ impl ModCollector<'_> {
                             context.def_interner.push_definition_type(definition_id, typ);
 
                             associated_constant_ids.insert(name.to_string(), definition_id);
-                            let name = Rc::new(name.to_string());
+                            let name = Arc::new(name.to_string());
                             associated_types.push(ResolvedGeneric { name, type_var, location });
                         }
                     }
@@ -712,7 +716,7 @@ impl ModCollector<'_> {
                         } else {
                             let type_variable_id = context.def_interner.next_type_variable_id();
                             associated_types.push(ResolvedGeneric {
-                                name: Rc::new(name.to_string()),
+                                name: Arc::new(name.to_string()),
                                 type_var: TypeVariable::unbound(type_variable_id, Kind::Normal),
                                 location: name.location(),
                             });
@@ -760,6 +764,7 @@ impl ModCollector<'_> {
     fn collect_submodules(
         &mut self,
         context: &mut Context,
+        state: &mut CheckState,
         crate_id: CrateId,
         parent_module_id: LocalModuleId,
         submodules: Vec<Documented<SortedSubModule>>,
@@ -818,6 +823,7 @@ impl ModCollector<'_> {
                         child.local_id,
                         crate_id,
                         context,
+                        state,
                         reuse_existing_module_declarations,
                     ));
                 }
@@ -842,6 +848,7 @@ impl ModCollector<'_> {
     fn parse_module_declaration(
         &mut self,
         context: &mut Context,
+        state: &mut CheckState,
         mod_decl: Documented<ModuleDeclaration>,
         crate_id: CrateId,
         parent_file_id: FileId,
@@ -887,7 +894,7 @@ impl ModCollector<'_> {
             }
         }
 
-        if let Some(old_location) = context.visited_files.get(&child_file_id) {
+        if let Some(old_location) = state.visited_files.get(&child_file_id) {
             let error = DefCollectorErrorKind::ModuleAlreadyPartOfCrate {
                 mod_name: mod_decl.ident.clone(),
                 location,
@@ -902,7 +909,7 @@ impl ModCollector<'_> {
             return errors;
         }
 
-        context.visited_files.insert(child_file_id, location);
+        state.visited_files.insert(child_file_id, location);
 
         // Parse the AST for the module we just found and then recursively look for it's defs
         let (ast, parsing_errors) = context.parsed_file_results(child_file_id);
@@ -951,6 +958,7 @@ impl ModCollector<'_> {
                     child_mod_id.local_id,
                     crate_id,
                     context,
+                    state,
                     reuse_existing_module_declarations,
                 ));
             }
@@ -1149,7 +1157,7 @@ pub fn collect_function(
         is_crate_root && function.name() == MAIN_FUNCTION
     };
     let has_export = function.def.attributes.has_export();
-    let has_allow_dead_code = function.def.attributes.has_allow("dead_code");
+    let has_allow_dead_code = function.def.attributes.has_allow(Lint::DeadCode);
 
     let name = function.name_ident().clone();
     let func_id = interner.push_empty_fn();
@@ -1298,7 +1306,7 @@ pub fn collect_struct(
     }
 
     let has_allow_dead_code =
-        unresolved.struct_def.attributes.iter().any(|attr| attr.kind.is_allow("dead_code"));
+        unresolved.struct_def.attributes.iter().any(|attr| attr.kind.is_allow(Lint::DeadCode));
 
     if !unresolved.struct_def.is_abi() && !has_allow_dead_code {
         usage_tracker.add_unused_item(
@@ -1406,7 +1414,7 @@ pub fn collect_enum(
     let parent_module_id = ModuleId { krate, local_id: module_id };
 
     let has_allow_dead_code =
-        unresolved.enum_def.attributes.iter().any(|attr| attr.kind.is_allow("dead_code"));
+        unresolved.enum_def.attributes.iter().any(|attr| attr.kind.is_allow(Lint::DeadCode));
 
     if !unresolved.enum_def.is_abi() && !has_allow_dead_code {
         usage_tracker.add_unused_item(
@@ -1611,6 +1619,19 @@ pub(crate) fn collect_trait_impl_items(
                 // Eventually when we find out what trait is this impl for we'll set it
                 // to the trait's visibility.
                 impl_method.def.visibility = ItemVisibility::Private;
+
+                // Deprecation belongs to the trait method, which every impl has to provide for as
+                // long as the trait requires it, so an impl method's own attribute means nothing.
+                impl_method.def.attributes.secondary.retain(|attribute| {
+                    let is_deprecated =
+                        matches!(attribute.kind, SecondaryAttributeKind::Deprecated(..));
+                    if is_deprecated {
+                        let location = attribute.location;
+                        errors
+                            .push(DefCollectorErrorKind::DeprecatedOnTraitImplMethod { location });
+                    }
+                    !is_deprecated
+                });
 
                 let func_id = interner.push_empty_fn();
                 let location = impl_method.location();

@@ -183,17 +183,17 @@ impl<F: AcirField + DebugToString, Registers: RegisterAllocator> BrilligContext<
         let bit_size = left.bit_size;
         assert!(bit_size != BitSize::Field.to_u32::<F>(), "Attempt to modulo fields");
 
-        let scratch_var_i = self.allocate_single_addr(bit_size);
-        let scratch_var_j = self.allocate_single_addr(bit_size);
+        let quotient = self.allocate_single_addr(bit_size);
+        let product = self.allocate_single_addr(bit_size);
 
-        // i = left / right
-        self.binary(left, right, *scratch_var_i, BrilligBinaryOp::UnsignedDiv);
+        // quotient = left / right
+        self.binary(left, right, *quotient, BrilligBinaryOp::UnsignedDiv);
 
-        // j = i * right
-        self.binary(*scratch_var_i, right, *scratch_var_j, BrilligBinaryOp::Mul);
+        // product = quotient * right
+        self.binary(*quotient, right, *product, BrilligBinaryOp::Mul);
 
-        // result_register = left - j
-        self.binary(left, *scratch_var_j, result, BrilligBinaryOp::Sub);
+        // result_register = left - product
+        self.binary(left, *product, result, BrilligBinaryOp::Sub);
     }
 
     fn binary_result_bit_size(operation: BrilligBinaryOp, arguments_bit_size: u32) -> u32 {
@@ -276,12 +276,18 @@ impl<F: AcirField + DebugToString, Registers: RegisterAllocator> BrilligContext<
     /// Adds a context and a section label to the next opcode.
     ///
     /// Entering a context resets the current section to 0 and the next section to 1.
+    ///
+    /// Trailing jumps to the new context are removed, as control falls through into it (see
+    /// [`super::artifact::BrilligArtifact::remove_trailing_jumps_to`]). Whether a jump is
+    /// redundant is therefore decided from the emitted code, independently of the order in
+    /// which blocks are compiled.
     pub(crate) fn enter_context(&mut self, label: Label) {
         assert!(label.section.is_none(), "new context should have no section");
+        self.obj.remove_trailing_jumps_to(&label);
         self.debug_show.enter_context(&label);
         self.context_label = label.clone();
         // Add a context label to the next opcode
-        self.obj.add_label_at_position(label, self.obj.index_of_next_opcode());
+        self.obj.add_label_at_next_opcode(label);
         self.enter_section(0);
         self.next_section = 1;
     }
@@ -289,8 +295,7 @@ impl<F: AcirField + DebugToString, Registers: RegisterAllocator> BrilligContext<
     /// Enter the given section within a basic block.
     pub(super) fn enter_section(&mut self, section: usize) {
         self.current_section = section;
-        self.obj
-            .add_label_at_position(self.current_section_label(), self.obj.index_of_next_opcode());
+        self.obj.add_label_at_next_opcode(self.current_section_label());
     }
 
     /// Create, reserve, and return a new section label.

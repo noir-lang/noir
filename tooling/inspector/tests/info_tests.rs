@@ -8,6 +8,22 @@ fn inspector_command() -> Command {
     Command::cargo_bin("noir-inspector").unwrap()
 }
 
+/// A command running the `nargo` binary.
+///
+/// `nargo` belongs to `nargo_cli`, so cargo does not tell this package's tests where it is
+/// (`CARGO_BIN_EXE_nargo` is only set for `nargo_cli`'s own tests). It is built into the profile
+/// directory, which is an ancestor of this test executable, so search upwards for it.
+fn nargo_command() -> Command {
+    let test_exe = std::env::current_exe().expect("Cannot get test executable path");
+    let nargo = format!("nargo{}", std::env::consts::EXE_SUFFIX);
+    let nargo = test_exe
+        .ancestors()
+        .map(|dir| dir.join(&nargo))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("`nargo` not found above {}", test_exe.display()));
+    Command::new(nargo)
+}
+
 fn test_program_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../test_programs/execution_success/assert_statement")
@@ -19,8 +35,7 @@ fn test_artifact_path() -> PathBuf {
     let artifact = program_dir.join("target/assert_statement_brillig.json");
 
     // always recompile to ensure correct version
-    #[allow(deprecated)]
-    let mut nargo = Command::cargo_bin("nargo").unwrap();
+    let mut nargo = nargo_command();
     nargo
         .arg("--program-dir")
         .arg(&program_dir)
@@ -85,8 +100,7 @@ fn test_artifact_with_acir() -> PathBuf {
     let program_dir = test_program_dir();
     let artifact = program_dir.join("target/assert_statement_acir.json");
 
-    #[allow(deprecated)]
-    let mut nargo = Command::cargo_bin("nargo").unwrap();
+    let mut nargo = nargo_command();
     nargo.arg("--program-dir").arg(&program_dir).arg("compile").arg("--force");
 
     nargo.assert().success();

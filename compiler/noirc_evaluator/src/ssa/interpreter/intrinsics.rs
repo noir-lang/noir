@@ -1,10 +1,11 @@
 use std::{hash::BuildHasher, io::Write};
 
-use acvm::{AcirField, BlackBoxFunctionSolver, BlackBoxResolutionError, FieldElement};
+use acvm::{
+    AcirField, BlackBoxFunctionSolver, BlackBoxResolutionError, FieldElement, acir::BlackBoxFunc,
+};
 use bn254_blackbox_solver::derive_generators;
 use iter_extended::{try_vecmap, vecmap};
 use noirc_printable_type::{PrintableType, PrintableValueDisplay, decode_printable_value};
-use num_bigint::BigUint;
 
 use crate::ssa::ir::{
     dfg,
@@ -13,7 +14,10 @@ use crate::ssa::ir::{
     value::ValueId,
 };
 
-use super::{ArrayValue, IResult, IResults, InternalError, Interpreter, InterpreterError, Value};
+use super::{
+    ArrayValue, IResult, IResults, InternalError, Interpreter, InterpreterError, Value,
+    value::StorageIdentity,
+};
 
 impl<W: Write> Interpreter<'_, W> {
     pub(super) fn call_intrinsic(
@@ -26,8 +30,21 @@ impl<W: Write> Interpreter<'_, W> {
             Intrinsic::ArrayLen => {
                 check_argument_count(args, 1, intrinsic)?;
                 let array = self.lookup_array_or_vector(args[0], "call to array_len")?;
-                let length = array.elements.borrow().len();
-                Ok(vec![Value::u32(length as u32)])
+                // `elements` holds the flattened slots, so a composite element type occupies more
+                // than one of them. `array_len` is the number of elements: that is what
+                // `simplify_call` folds `array_len` of an array to, and what `as_vector` reports
+                // for the same array.
+                let length = match array.length {
+                    Some(length) => length.0,
+                    // A vector does not carry its length in its storage; the two-argument form of
+                    // the intrinsic supplies it. Recover it from the slot count instead.
+                    None => {
+                        let element_types = array.element_types.len();
+                        let slots = array.elements.borrow().len();
+                        slots.checked_div(element_types).unwrap_or(0) as u32
+                    }
+                };
+                Ok(vec![Value::u32(length)])
             }
             Intrinsic::ArrayAsStrUnchecked => {
                 check_argument_count(args, 1, intrinsic)?;
@@ -103,256 +120,125 @@ impl<W: Write> Interpreter<'_, W> {
                 self.to_radix(endian, element_type, args[0], field, radix, results[0])
             }
             Intrinsic::BlackBox(black_box_func) => match black_box_func {
-                acvm::acir::BlackBoxFunc::AES128Encrypt => {
+                BlackBoxFunc::AES128Encrypt => {
                     check_argument_count(args, 3, intrinsic)?;
                     let inputs = self.lookup_bytes(args[0], "call AES128Encrypt BlackBox")?;
-                    let iv = self.lookup_bytes(args[1], "call AES128Encrypt BlackBox")?;
-                    let key = self.lookup_bytes(args[2], "call AES128Encrypt BlackBox")?;
-                    let iv_len = iv.len();
-                    let iv_array: [u8; 16] = iv.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 16,
-                            size: iv_len,
-                        })
-                    })?;
-                    let key_len = key.len();
-                    let key_array: [u8; 16] = key.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 16,
-                            size: key_len,
-                        })
-                    })?;
-                    let result =
-                        acvm::blackbox_solver::aes128_encrypt(&inputs, iv_array, key_array)
-                            .map_err(Self::convert_error)?;
-                    let result = result.iter().map(|v| u128::from(*v).into());
-                    let result = Value::array_from_iter(result, NumericType::unsigned(8))?;
-                    Ok(vec![result])
+                    let iv =
+                        fixed_size(self.lookup_bytes(args[1], "call AES128Encrypt BlackBox")?)?;
+                    let key =
+                        fixed_size(self.lookup_bytes(args[2], "call AES128Encrypt BlackBox")?)?;
+                    let result = acvm::blackbox_solver::aes128_encrypt(&inputs, iv, key)
+                        .map_err(Self::convert_error)?;
+                    Ok(vec![unsigned_array(result, 8)?])
                 }
-                acvm::acir::BlackBoxFunc::AND => {
+                BlackBoxFunc::AES256Encrypt => {
+                    check_argument_count(args, 3, intrinsic)?;
+                    let inputs = self.lookup_bytes(args[0], "call AES256Encrypt BlackBox")?;
+                    let iv =
+                        fixed_size(self.lookup_bytes(args[1], "call AES256Encrypt BlackBox")?)?;
+                    let key =
+                        fixed_size(self.lookup_bytes(args[2], "call AES256Encrypt BlackBox")?)?;
+                    let result = acvm::blackbox_solver::aes256_encrypt(&inputs, iv, key)
+                        .map_err(Self::convert_error)?;
+                    Ok(vec![unsigned_array(result, 8)?])
+                }
+                BlackBoxFunc::AND => {
                     Err(InterpreterError::Internal(InternalError::UnexpectedInstruction {
                         reason: "AND instruction should have already been evaluated",
                     }))
                 }
-                acvm::acir::BlackBoxFunc::XOR => {
+                BlackBoxFunc::XOR => {
                     Err(InterpreterError::Internal(InternalError::UnexpectedInstruction {
                         reason: "XOR instruction should have already been evaluated",
                     }))
                 }
-                acvm::acir::BlackBoxFunc::RANGE => {
+                BlackBoxFunc::RANGE => {
                     Err(InterpreterError::Internal(InternalError::UnexpectedInstruction {
                         reason: "RANGE instruction should have already been evaluated",
                     }))
                 }
-                acvm::acir::BlackBoxFunc::Blake2s => {
+                BlackBoxFunc::Blake2s | BlackBoxFunc::Blake3 => {
                     check_argument_count(args, 1, intrinsic)?;
-                    let inputs = self.lookup_bytes(args[0], "call Blake2s BlackBox")?;
-                    let result =
-                        acvm::blackbox_solver::blake2s(&inputs).map_err(Self::convert_error)?;
-                    let result = result.iter().map(|e| u128::from(*e).into());
-                    let result = Value::array_from_iter(result, NumericType::unsigned(8))?;
-                    Ok(vec![result])
-                }
-                acvm::acir::BlackBoxFunc::Blake3 => {
-                    check_argument_count(args, 1, intrinsic)?;
-                    let inputs = self.lookup_bytes(args[0], "call Blake3 BlackBox")?;
-                    let results =
-                        acvm::blackbox_solver::blake3(&inputs).map_err(Self::convert_error)?;
-                    let results = results.iter().map(|e| u128::from(*e).into());
-                    let results = Value::array_from_iter(results, NumericType::unsigned(8))?;
-                    Ok(vec![results])
-                }
-                acvm::acir::BlackBoxFunc::EcdsaSecp256k1 => {
-                    check_argument_count(args, 5, intrinsic)?;
-                    let x = self.lookup_bytes(args[0], "call EcdsaSecp256k1 BlackBox")?;
-                    let y = self.lookup_bytes(args[1], "call EcdsaSecp256k1 BlackBox")?;
-                    let s = self.lookup_bytes(args[2], "call EcdsaSecp256k1 BlackBox")?;
-                    let m = self.lookup_bytes(args[3], "call EcdsaSecp256k1 BlackBox")?;
-                    let predicate = self.lookup_bool(args[4], "call EcdsaSecp256k1 BlackBox")?;
-                    let x_len = x.len();
-                    let x_array: &[u8; 32] = &x.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 32,
-                            size: x_len,
-                        })
-                    })?;
-                    let y_len = y.len();
-                    let y_array: &[u8; 32] = &y.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 32,
-                            size: y_len,
-                        })
-                    })?;
-                    let s_len = s.len();
-                    let s_array: &[u8; 64] = &s.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 64,
-                            size: s_len,
-                        })
-                    })?;
-                    let m_len = m.len();
-                    let m_array: &[u8; 32] = &m.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 32,
-                            size: m_len,
-                        })
-                    })?;
-                    let result = if predicate {
-                        acvm::blackbox_solver::ecdsa_secp256k1_verify(
-                            m_array, x_array, y_array, s_array,
-                        )
-                        .map_err(Self::convert_error)?
-                    } else {
-                        true
-                    };
-                    Ok(vec![Value::from_constant(
-                        result.into(),
-                        NumericType::Unsigned { bit_size: 1 },
-                    )?])
-                }
-                acvm::acir::BlackBoxFunc::EcdsaSecp256r1 => {
-                    check_argument_count(args, 5, intrinsic)?;
-                    let x = self.lookup_bytes(args[0], "call EcdsaSecp256r1 BlackBox")?;
-                    let y = self.lookup_bytes(args[1], "call EcdsaSecp256r1 BlackBox")?;
-                    let s = self.lookup_bytes(args[2], "call EcdsaSecp256r1 BlackBox")?;
-                    let m = self.lookup_bytes(args[3], "call EcdsaSecp256r1 BlackBox")?;
-                    let predicate = self.lookup_bool(args[4], "call EcdsaSecp256r1 BlackBox")?;
-                    let x_len = x.len();
-                    let x_array: &[u8; 32] = &x.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 32,
-                            size: x_len,
-                        })
-                    })?;
-                    let y_len = y.len();
-                    let y_array: &[u8; 32] = &y.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 32,
-                            size: y_len,
-                        })
-                    })?;
-                    let s_len = s.len();
-                    let s_array: &[u8; 64] = &s.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 64,
-                            size: s_len,
-                        })
-                    })?;
-                    let m_len = m.len();
-                    let m_array: &[u8; 32] = &m.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 32,
-                            size: m_len,
-                        })
-                    })?;
-
-                    let result = if predicate {
-                        acvm::blackbox_solver::ecdsa_secp256r1_verify(
-                            m_array, x_array, y_array, s_array,
-                        )
-                        .map_err(Self::convert_error)?
-                    } else {
-                        true
-                    };
-                    Ok(vec![Value::from_constant(
-                        result.into(),
-                        NumericType::Unsigned { bit_size: 1 },
-                    )?])
-                }
-                acvm::acir::BlackBoxFunc::MultiScalarMul => {
-                    check_argument_count(args, 3, intrinsic)?;
-                    let input_points =
-                        self.lookup_array_or_vector(args[0], "call to MultiScalarMul blackbox")?;
-                    let mut points = Vec::new();
-                    for v in input_points.elements.borrow().iter() {
-                        points.push(
-                            v.as_field().ok_or(
-                                InterpreterError::Internal(InternalError::TypeError {
-                                    value_id: args[0],
-                                    value: v.to_string(),
-                                    expected_type: "field",
-                                    instruction: "retrieving ec points in call to MultiScalarMul blackbox",
-                                })
-                            )?);
-                    }
-                    let scalars =
-                        self.lookup_array_or_vector(args[1], "call to MultiScalarMul blackbox")?;
-                    let mut scalars_lo = Vec::new();
-                    let mut scalars_hi = Vec::new();
-                    for (i, v) in scalars.elements.borrow().iter().enumerate() {
-                        if i % 2 == 0 {
-                            scalars_lo.push(v.as_field().ok_or(
-                                InterpreterError::Internal(InternalError::TypeError {
-                                    value_id: args[0],
-                                    value: v.to_string(),
-                                    expected_type: "Field",
-                                    instruction: "retrieving scalars in call to MultiScalarMul blackbox",
-                                })
-                            )?);
+                    let (hash, instruction): (fn(&[u8]) -> _, _) =
+                        if black_box_func == BlackBoxFunc::Blake2s {
+                            (acvm::blackbox_solver::blake2s, "call Blake2s BlackBox")
                         } else {
-                            scalars_hi.push(v.as_field().ok_or(
-                                InterpreterError::Internal(InternalError::TypeError {
-                                    value_id: args[0],
-                                    value: v.to_string(),
-                                    expected_type: "Field",
-                                    instruction: "retrieving scalars in call to MultiScalarMul blackbox",
-                                })
-                            )?);
-                        }
-                    }
-                    let predicate = self.lookup_bool(
-                        args[2],
-                        "retrieving predicate in call to MultiScalarMul blackbox",
-                    )?;
+                            (acvm::blackbox_solver::blake3, "call Blake3 BlackBox")
+                        };
+                    let inputs = self.lookup_bytes(args[0], instruction)?;
+                    let result = hash(&inputs).map_err(Self::convert_error)?;
+                    Ok(vec![unsigned_array(result, 8)?])
+                }
+                BlackBoxFunc::EcdsaSecp256k1 | BlackBoxFunc::EcdsaSecp256r1 => {
+                    check_argument_count(args, 5, intrinsic)?;
+                    let (verify, instruction): (EcdsaVerifier, _) =
+                        if black_box_func == BlackBoxFunc::EcdsaSecp256k1 {
+                            (
+                                acvm::blackbox_solver::ecdsa_secp256k1_verify,
+                                "call EcdsaSecp256k1 BlackBox",
+                            )
+                        } else {
+                            (
+                                acvm::blackbox_solver::ecdsa_secp256r1_verify,
+                                "call EcdsaSecp256r1 BlackBox",
+                            )
+                        };
+                    let x = fixed_size(self.lookup_bytes(args[0], instruction)?)?;
+                    let y = fixed_size(self.lookup_bytes(args[1], instruction)?)?;
+                    let s = fixed_size(self.lookup_bytes(args[2], instruction)?)?;
+                    let m = fixed_size(self.lookup_bytes(args[3], instruction)?)?;
+                    let predicate = self.lookup_bool(args[4], instruction)?;
+                    let result = if predicate {
+                        verify(&m, &x, &y, &s).map_err(Self::convert_error)?
+                    } else {
+                        true
+                    };
+                    Ok(vec![Value::from_constant(
+                        result.into(),
+                        NumericType::Unsigned { bit_size: 1 },
+                    )?])
+                }
+                BlackBoxFunc::MultiScalarMul => {
+                    check_argument_count(args, 3, intrinsic)?;
+                    let instruction = "call to MultiScalarMul blackbox";
+                    let points = self.lookup_vec_field(args[0], instruction)?;
+                    let scalars = self.lookup_vec_field(args[1], instruction)?;
+                    let scalars_lo: Vec<_> = scalars.iter().copied().step_by(2).collect();
+                    let scalars_hi: Vec<_> = scalars.iter().copied().skip(1).step_by(2).collect();
+                    let predicate = self.lookup_bool(args[2], instruction)?;
 
                     let solver = bn254_blackbox_solver::Bn254BlackBoxSolver;
                     let result =
                         solver.multi_scalar_mul(&points, &scalars_lo, &scalars_hi, predicate);
                     let (x, y) = result.map_err(Self::convert_error)?;
-                    let result = new_embedded_curve_point(x, y)?;
-                    Ok(vec![result])
+                    Ok(vec![new_embedded_curve_point(x, y)?])
                 }
-                acvm::acir::BlackBoxFunc::Keccakf1600 => {
+                BlackBoxFunc::Keccakf1600 => {
                     check_argument_count(args, 1, intrinsic)?;
                     let inputs = self.lookup_vec_u64(args[0], "call to Keccakf1600 BlackBox")?;
-                    let input_len = inputs.len();
-                    let inputs_array: [u64; 25] = inputs.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 25,
-                            size: input_len,
-                        })
-                    })?;
-                    let results = acvm::blackbox_solver::keccakf1600(inputs_array)
+                    let results = acvm::blackbox_solver::keccakf1600(fixed_size(inputs)?)
                         .map_err(Self::convert_error)?;
-                    let results = results.iter().map(|e| u128::from(*e).into());
-                    let results =
-                        Value::array_from_iter(results, NumericType::Unsigned { bit_size: 64 })?;
-                    Ok(vec![results])
+                    Ok(vec![unsigned_array(results, 64)?])
                 }
-                acvm::acir::BlackBoxFunc::RecursiveAggregation => {
+                BlackBoxFunc::RecursiveAggregation => {
                     // Recursive aggregation only updates the backend internal state
                     // from the SSA interpreter, it is a no-op.
                     Ok(vec![])
                 }
-                acvm::acir::BlackBoxFunc::EmbeddedCurveAdd => {
+                BlackBoxFunc::EmbeddedCurveAdd => {
                     check_argument_count(args, 5, intrinsic)?;
+                    let instruction = "call EmbeddedCurveAdd BlackBox";
                     let solver = bn254_blackbox_solver::Bn254BlackBoxSolver;
-                    let lhs = (
-                        self.lookup_field(args[0], "call EmbeddedCurveAdd BlackBox")?,
-                        self.lookup_field(args[1], "call EmbeddedCurveAdd BlackBox")?,
-                    );
-                    let rhs = (
-                        self.lookup_field(args[2], "call EmbeddedCurveAdd BlackBox")?,
-                        self.lookup_field(args[3], "call EmbeddedCurveAdd BlackBox")?,
-                    );
-                    let predicate = self.lookup_bool(args[4], "call EmbeddedCurveAdd BlackBox")?;
-                    let result = solver.ec_add(&lhs.0, &lhs.1, &rhs.0, &rhs.1, predicate);
+                    let lhs_x = self.lookup_field(args[0], instruction)?;
+                    let lhs_y = self.lookup_field(args[1], instruction)?;
+                    let rhs_x = self.lookup_field(args[2], instruction)?;
+                    let rhs_y = self.lookup_field(args[3], instruction)?;
+                    let predicate = self.lookup_bool(args[4], instruction)?;
+                    let result = solver.ec_add(&lhs_x, &lhs_y, &rhs_x, &rhs_y, predicate);
                     let (x, y) = result.map_err(Self::convert_error)?;
-                    let result = new_embedded_curve_point(x, y)?;
-                    Ok(vec![result])
+                    Ok(vec![new_embedded_curve_point(x, y)?])
                 }
-
-                acvm::acir::BlackBoxFunc::Poseidon2Permutation => {
+                BlackBoxFunc::Poseidon2Permutation => {
                     check_argument_count(args, 1, intrinsic)?;
                     let inputs = self
                         .lookup_vec_field(args[0], "call Poseidon2Permutation BlackBox (inputs)")?;
@@ -362,28 +248,13 @@ impl<W: Write> Interpreter<'_, W> {
                     let result = Value::array_from_iter(result, NumericType::NativeField)?;
                     Ok(vec![result])
                 }
-                acvm::acir::BlackBoxFunc::Sha256Compression => {
+                BlackBoxFunc::Sha256Compression => {
                     check_argument_count(args, 2, intrinsic)?;
-                    let inputs = self.lookup_vec_u32(args[0], "call Sha256Compression BlackBox")?;
-                    let state = self.lookup_vec_u32(args[1], "call Sha256Compression BlackBox")?;
-                    let input_len = inputs.len();
-                    let inputs: [u32; 16] = inputs.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 16,
-                            size: input_len,
-                        })
-                    })?;
-                    let state_len = state.len();
-                    let mut state: [u32; 8] = state.try_into().map_err(|_| {
-                        InterpreterError::Internal(InternalError::InvalidInputSize {
-                            expected_size: 8,
-                            size: state_len,
-                        })
-                    })?;
+                    let instruction = "call Sha256Compression BlackBox";
+                    let inputs = fixed_size(self.lookup_vec_u32(args[0], instruction)?)?;
+                    let mut state = fixed_size(self.lookup_vec_u32(args[1], instruction)?)?;
                     acvm::blackbox_solver::sha256_compression(&mut state, &inputs);
-                    let result = state.iter().map(|e| u128::from(*e).into());
-                    let result = Value::array_from_iter(result, NumericType::unsigned(32))?;
-                    Ok(vec![result])
+                    Ok(vec![unsigned_array(state, 32)?])
                 }
             },
             Intrinsic::Hint(_) => self.lookup_all(args),
@@ -430,10 +301,8 @@ impl<W: Write> Interpreter<'_, W> {
                 let generators = derive_generators(&inputs, n.0, index);
                 let mut result = Vec::with_capacity(inputs.len());
                 for generator in &generators {
-                    let x_big: BigUint = generator.x.into();
-                    let x = FieldElement::from_le_bytes_reduce(&x_big.to_bytes_le());
-                    let y_big: BigUint = generator.y.into();
-                    let y = FieldElement::from_le_bytes_reduce(&y_big.to_bytes_le());
+                    let x = FieldElement::from_repr(generator.x);
+                    let y = FieldElement::from_repr(generator.y);
                     result.push(Value::from_constant(x, NumericType::NativeField)?);
                     result.push(Value::from_constant(y, NumericType::NativeField)?);
                 }
@@ -515,7 +384,9 @@ impl<W: Write> Interpreter<'_, W> {
     /// interpreter agrees with Brillig execution. In a constrained (ACIR) context reference counts
     /// are not tracked, so we always copy.
     fn vector_mutates_in_place(&self, vector: &ArrayValue) -> bool {
-        self.in_unconstrained_context() && *vector.rc.borrow() == 1
+        self.in_unconstrained_context()
+            && *vector.rc.borrow() == 1
+            && !self.is_global_storage(vector.elements.as_ptr() as StorageIdentity)
     }
 
     /// Apply `f` to a vector's backing elements, mutating them in place when
@@ -525,12 +396,21 @@ impl<W: Write> Interpreter<'_, W> {
     /// When mutating in place the returned vector shares its backing store with `vector`, so any
     /// other handle to the same vector observes the mutation as well — exactly as in Brillig when
     /// the reference count is 1 and the ownership pass did not insert a protecting `inc_rc`.
+    ///
+    /// `intrinsic` is the operation on whose behalf the mutation happens; it must declare
+    /// itself a mutator (see [check_intrinsic_mutation_label]).
     fn update_vector_elements<R>(
         &self,
+        intrinsic: Intrinsic,
         vector: ArrayValue,
         f: impl FnOnce(&mut Vec<Value>) -> IResult<R>,
     ) -> IResult<(R, Value)> {
         if self.vector_mutates_in_place(&vector) {
+            check_intrinsic_mutation_label(intrinsic)?;
+            self.check_purity_on_mutation(
+                vector.elements.as_ptr() as StorageIdentity,
+                "a vector intrinsic writing through its input vector",
+            )?;
             let result = f(&mut vector.elements.borrow_mut())?;
             Ok((result, Value::ArrayOrVector(vector)))
         } else {
@@ -548,23 +428,24 @@ impl<W: Write> Interpreter<'_, W> {
 
         let new_values = try_vecmap(args.iter().skip(2), |arg| self.lookup(*arg))?;
 
-        let (_, new_vector) = self.update_vector_elements(vector, |elements| {
-            // The vector might contain more elements than its length.
-            // We need to either insert before the extras, overwrite, or remove them.
-            // We could remove any extras and then append:
-            //  elements.truncate(width * length as usize);
-            // But the way some SSA passes work is that they assume we *always* grow the vector capacity,
-            // so instead of truncating, we append as well as overwrite.
-            let end_index = width * (length as usize);
-            let push_only = end_index == elements.len();
-            for (i, value) in new_values.into_iter().enumerate() {
-                if !push_only {
-                    elements[end_index + i] = value.clone();
+        let (_, new_vector) =
+            self.update_vector_elements(Intrinsic::VectorPushBack, vector, |elements| {
+                // The vector might contain more elements than its length.
+                // We need to either insert before the extras, overwrite, or remove them.
+                // We could remove any extras and then append:
+                //  elements.truncate(width * length as usize);
+                // But the way some SSA passes work is that they assume we *always* grow the vector capacity,
+                // so instead of truncating, we append as well as overwrite.
+                let end_index = width * (length as usize);
+                let push_only = end_index == elements.len();
+                for (i, value) in new_values.into_iter().enumerate() {
+                    if !push_only {
+                        elements[end_index + i] = value.clone();
+                    }
+                    elements.push(value);
                 }
-                elements.push(value);
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
 
         let new_length = Value::u32(length + 1);
         Ok(vec![new_length, new_vector])
@@ -577,12 +458,13 @@ impl<W: Write> Interpreter<'_, W> {
 
         let new_values = try_vecmap(args.iter().skip(2), |arg| self.lookup(*arg))?;
 
-        let (_, new_vector) = self.update_vector_elements(vector, |elements| {
-            let mut prefixed = new_values;
-            prefixed.append(elements);
-            *elements = prefixed;
-            Ok(())
-        })?;
+        let (_, new_vector) =
+            self.update_vector_elements(Intrinsic::VectorPushFront, vector, |elements| {
+                let mut prefixed = new_values;
+                prefixed.append(elements);
+                *elements = prefixed;
+                Ok(())
+            })?;
 
         let new_length = Value::u32(length + 1);
         Ok(vec![new_length, new_vector])
@@ -608,11 +490,12 @@ impl<W: Write> Interpreter<'_, W> {
         let width = vector.element_types.len();
         let last_index = width * (length as usize - 1);
 
-        let (popped_elements, new_vector) = self.update_vector_elements(vector, |elements| {
-            let popped = elements[last_index..last_index + width].to_vec();
-            elements.truncate(elements.len() - width);
-            Ok(popped)
-        })?;
+        let (popped_elements, new_vector) =
+            self.update_vector_elements(Intrinsic::VectorPopBack, vector, |elements| {
+                let popped = elements[last_index..last_index + width].to_vec();
+                elements.truncate(elements.len() - width);
+                Ok(popped)
+            })?;
 
         let new_length = Value::u32(length - 1);
         let mut results = vec![new_length, new_vector];
@@ -633,9 +516,10 @@ impl<W: Write> Interpreter<'_, W> {
 
         let width = vector.element_types.len();
 
-        let (mut results, new_vector) = self.update_vector_elements(vector, |elements| {
-            Ok(elements.drain(0..width).collect::<Vec<_>>())
-        })?;
+        let (mut results, new_vector) =
+            self.update_vector_elements(Intrinsic::VectorPopFront, vector, |elements| {
+                Ok(elements.drain(0..width).collect::<Vec<_>>())
+            })?;
 
         let new_length = Value::u32(length - 1);
         results.push(new_length);
@@ -652,13 +536,14 @@ impl<W: Write> Interpreter<'_, W> {
 
         let new_values = try_vecmap(args.iter().skip(3), |arg| self.lookup(*arg))?;
 
-        let (_, new_vector) = self.update_vector_elements(vector, |elements| {
-            let start = index as usize * width;
-            for (offset, value) in new_values.into_iter().enumerate() {
-                elements.insert(start + offset, value);
-            }
-            Ok(())
-        })?;
+        let (_, new_vector) =
+            self.update_vector_elements(Intrinsic::VectorInsert, vector, |elements| {
+                let start = index as usize * width;
+                for (offset, value) in new_values.into_iter().enumerate() {
+                    elements.insert(start + offset, value);
+                }
+                Ok(())
+            })?;
 
         let new_length = Value::u32(length + 1);
         Ok(vec![new_length, new_vector])
@@ -679,9 +564,10 @@ impl<W: Write> Interpreter<'_, W> {
         let width = vector.element_types.len();
         let index = index as usize * width;
 
-        let (removed, new_vector) = self.update_vector_elements(vector, |elements| {
-            Ok(elements.drain(index..index + width).collect::<Vec<_>>())
-        })?;
+        let (removed, new_vector) =
+            self.update_vector_elements(Intrinsic::VectorRemove, vector, |elements| {
+                Ok(elements.drain(index..index + width).collect::<Vec<_>>())
+            })?;
 
         let new_length = Value::u32(length - 1);
         let mut results = vec![new_length, new_vector];
@@ -773,6 +659,21 @@ impl<W: Write> Interpreter<'_, W> {
     }
 }
 
+/// Checks that an intrinsic about to write through its input vector's backing store
+/// declares itself a mutator via [Intrinsic::mutates_array_operand_in_brillig].
+///
+/// Purity analysis uses that list to classify functions containing intrinsic calls,
+/// so an intrinsic that mutates without being listed silently poisons the recorded
+/// purity of every function it appears in. Checking at the moment of mutation keeps
+/// the list and the interpreter's (Brillig-mirroring) behavior from drifting apart.
+pub(super) fn check_intrinsic_mutation_label(intrinsic: Intrinsic) -> IResult<()> {
+    if intrinsic.mutates_array_operand_in_brillig() {
+        Ok(())
+    } else {
+        Err(InterpreterError::IntrinsicPurityViolation { intrinsic })
+    }
+}
+
 fn check_argument_count(
     args: &[ValueId],
     expected_count: usize,
@@ -817,6 +718,30 @@ fn check_vector_can_pop_all_element_types(vector_id: ValueId, vector: &ArrayValu
             element_types: vecmap(vector.element_types.iter(), ToString::to_string),
         }))
     }
+}
+
+type EcdsaVerifier = fn(
+    hashed_msg: &[u8; 32],
+    public_key_x: &[u8; 32],
+    public_key_y: &[u8; 32],
+    signature: &[u8; 64],
+) -> Result<bool, BlackBoxResolutionError>;
+
+/// Converts `values` into an array of exactly `N` elements.
+fn fixed_size<T, const N: usize>(values: Vec<T>) -> IResult<[T; N]> {
+    let size = values.len();
+    values.try_into().map_err(|_| {
+        InterpreterError::Internal(InternalError::InvalidInputSize { expected_size: N, size })
+    })
+}
+
+/// Creates an array of unsigned integers of the given bit size.
+fn unsigned_array(
+    values: impl IntoIterator<Item = impl Into<u128>>,
+    bit_size: u32,
+) -> IResult<Value> {
+    let values = values.into_iter().map(|value| FieldElement::from(value.into()));
+    Value::array_from_iter(values, NumericType::unsigned(bit_size))
 }
 
 fn new_embedded_curve_point(x: FieldElement, y: FieldElement) -> IResult<Value> {
@@ -932,4 +857,30 @@ fn value_to_string(name: &'static str, value: &Value) -> IResult<String> {
         }));
     };
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InternalError, InterpreterError, fixed_size};
+
+    #[test]
+    fn fixed_size_accepts_exact_length() {
+        let array: [u8; 3] = fixed_size(vec![1, 2, 3]).unwrap();
+        assert_eq!(array, [1, 2, 3]);
+    }
+
+    #[test]
+    fn fixed_size_reports_expected_and_actual_length() {
+        let error = fixed_size::<u8, 16>(vec![0; 15]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                InterpreterError::Internal(InternalError::InvalidInputSize {
+                    expected_size: 16,
+                    size: 15
+                })
+            ),
+            "{error:?}"
+        );
+    }
 }

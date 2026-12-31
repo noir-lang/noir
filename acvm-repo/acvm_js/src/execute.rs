@@ -308,7 +308,7 @@ impl<'a, B: BlackBoxFunctionSolver<FieldElement>> ProgramExecutor<'a, B> {
                             }
                         }
                         acvm.resolve_pending_acir_call(call_resolved_outputs);
-                        witness_stack.push(call_info.id.as_u32(), call_solved_witness.clone());
+                        witness_stack.push(call_info.id.as_u32(), call_solved_witness);
                     }
                 }
             }

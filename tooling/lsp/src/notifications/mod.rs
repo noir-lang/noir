@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
+use std::sync::Arc;
 
 use crate::requests::{file_path_to_file_id, uri_to_file_path};
 use crate::{
@@ -24,9 +24,10 @@ use noirc_driver::{CrateName, NOIR_ARTIFACT_VERSION_STRING};
 use noirc_errors::reporter::CustomLabel;
 use noirc_errors::{CustomDiagnostic, DiagnosticKind, Location};
 use noirc_frontend::elaborator::{FrontendOptions, UnstableFeature};
+use noirc_frontend::hir::comptime::ComptimeIo;
 use noirc_frontend::hir::def_collector::dc_crate::{CompilationErrors, DefCollector};
 use noirc_frontend::hir::def_map::{CrateDefMap, LocalModuleId};
-use noirc_frontend::hir::{Context, LspMode};
+use noirc_frontend::hir::{CheckState, Context, LspMode};
 use noirc_frontend::parse_program;
 
 use crate::types::{
@@ -43,7 +44,7 @@ use crate::{
 pub(super) fn on_initialized(
     state: &mut LspState,
     _params: InitializedParams,
-) -> ControlFlow<Result<(), async_lsp::Error>> {
+) -> Result<(), async_lsp::Error> {
     // Register a file watcher for Nargo.toml so we get notified when it changes.
     let registration = Registration {
         id: "nargo-toml-watcher".to_string(),
@@ -61,13 +62,13 @@ pub(super) fn on_initialized(
     drop(
         state.client.register_capability(RegistrationParams { registrations: vec![registration] }),
     );
-    ControlFlow::Continue(())
+    Ok(())
 }
 
 pub(super) fn on_did_change_watched_files(
     state: &mut LspState,
     params: DidChangeWatchedFilesParams,
-) -> ControlFlow<Result<(), async_lsp::Error>> {
+) -> Result<(), async_lsp::Error> {
     for change in params.changes {
         if change.typ == FileChangeType::DELETED {
             // If a Nargo.toml was deleted, clear any diagnostics on it.
@@ -108,75 +109,65 @@ pub(super) fn on_did_change_watched_files(
             let _ = handle_text_document_open_or_close_notification(state, uri);
         }
     }
-    ControlFlow::Continue(())
+    Ok(())
 }
 
 pub(super) fn on_did_change_configuration(
     _state: &mut LspState,
     _params: DidChangeConfigurationParams,
-) -> ControlFlow<Result<(), async_lsp::Error>> {
-    ControlFlow::Continue(())
+) -> Result<(), async_lsp::Error> {
+    Ok(())
 }
 
 pub(crate) fn on_did_open_text_document(
     state: &mut LspState,
     params: DidOpenTextDocumentParams,
-) -> ControlFlow<Result<(), async_lsp::Error>> {
+) -> Result<(), async_lsp::Error> {
     state.input_files.insert(params.text_document.uri.to_string(), params.text_document.text);
 
     let document_uri = params.text_document.uri;
 
-    match handle_text_document_open_or_close_notification(state, document_uri) {
-        Ok(_) => ControlFlow::Continue(()),
-        Err(err) => ControlFlow::Break(Err(err)),
-    }
+    handle_text_document_open_or_close_notification(state, document_uri)
 }
 
 pub(super) fn on_did_change_text_document(
     state: &mut LspState,
     params: DidChangeTextDocumentParams,
-) -> ControlFlow<Result<(), async_lsp::Error>> {
-    let text = params.content_changes.into_iter().next().unwrap().text;
+) -> Result<(), async_lsp::Error> {
+    let Some(content_change) = params.content_changes.into_iter().next() else {
+        return Ok(());
+    };
+    let text = content_change.text;
     state.input_files.insert(params.text_document.uri.to_string(), text.clone());
     state.workspace_symbol_cache.reprocess_uri(&params.text_document.uri);
 
     let document_uri = params.text_document.uri;
 
-    match handle_on_did_change_text_document_notification(state, document_uri, &text) {
-        Ok(_) => ControlFlow::Continue(()),
-        Err(err) => ControlFlow::Break(Err(err)),
-    }
+    handle_on_did_change_text_document_notification(state, document_uri, &text)
 }
 
 pub(super) fn on_did_close_text_document(
     state: &mut LspState,
     params: DidCloseTextDocumentParams,
-) -> ControlFlow<Result<(), async_lsp::Error>> {
+) -> Result<(), async_lsp::Error> {
     state.input_files.remove(&params.text_document.uri.to_string());
     state.workspace_symbol_cache.reprocess_uri(&params.text_document.uri);
 
     let document_uri = params.text_document.uri;
 
-    match handle_text_document_open_or_close_notification(state, document_uri) {
-        Ok(_) => ControlFlow::Continue(()),
-        Err(err) => ControlFlow::Break(Err(err)),
-    }
+    handle_text_document_open_or_close_notification(state, document_uri)
 }
 
 pub(super) fn on_did_save_text_document(
     state: &mut LspState,
     params: DidSaveTextDocumentParams,
-) -> ControlFlow<Result<(), async_lsp::Error>> {
-    let workspace = match workspace_from_document_uri(state, params.text_document.uri) {
-        Ok(Some(workspace)) => workspace,
-        Ok(None) => return ControlFlow::Continue(()),
-        Err(err) => return ControlFlow::Break(Err(err)),
+) -> Result<(), async_lsp::Error> {
+    let Some(workspace) = workspace_from_document_uri(state, params.text_document.uri)? else {
+        return Ok(());
     };
 
-    match process_workspace(state, &workspace) {
-        Ok(_) => ControlFlow::Continue(()),
-        Err(err) => ControlFlow::Break(Err(err)),
-    }
+    process_workspace(state, &workspace)?;
+    Ok(())
 }
 
 fn handle_text_document_open_or_close_notification(
@@ -328,13 +319,15 @@ pub(crate) fn process_workspace(
         );
     }
 
-    let parsed_files = parse_diff(&workspace_file_manager, state);
+    let parsed_files = Arc::new(parse_diff(&workspace_file_manager, state));
+    let workspace_file_manager = Arc::new(workspace_file_manager);
 
     for package in workspace {
-        let (mut context, crate_id) =
+        let (context, crate_id) =
             crate::prepare_package(&workspace_file_manager, &parsed_files, package);
 
-        let file_diagnostics = match check_crate(&mut context, crate_id, &Default::default()) {
+        let (context, result) = check_crate(context, crate_id, &Default::default());
+        let file_diagnostics = match result {
             Ok(((), warnings)) => warnings,
             Err(errors_and_warnings) => errors_and_warnings,
         };
@@ -347,6 +340,8 @@ pub(crate) fn process_workspace(
             });
         }
 
+        // The analysis is cached in parts so that single file changes can update them in place.
+        let context = context.into_context();
         state.package_cache.insert(
             package.root_dir.clone(),
             PackageCacheData {
@@ -398,7 +393,7 @@ pub(crate) fn process_workspace_for_single_file_change(
 
     // We need to replace the file's source in the file manager
     let file_id = file_path_to_file_id(file_map, &PathString::from(&file_path))?;
-    file_manager.replace_file(file_id, file_source.to_string());
+    Arc::make_mut(&mut file_manager).replace_file(file_id, file_source.to_string());
 
     let mut node_interner = package_cache.node_interner;
 
@@ -438,7 +433,7 @@ pub(crate) fn process_workspace_for_single_file_change(
     let sorted_module = parsed_program.into_sorted();
     let def_collector = DefCollector::new(crate_def_map);
     let mut context =
-        Context::from_existing(&file_manager, &parsed_files, node_interner, def_maps, crate_graph);
+        Context::from_existing(file_manager, parsed_files, node_interner, def_maps, crate_graph);
     context.activate_lsp_mode(LspMode::SingleFile);
 
     // Here we enable all options because we won't show errors to users, so it's easier to
@@ -460,6 +455,8 @@ pub(crate) fn process_workspace_for_single_file_change(
         &mut context,
         def_collector,
         options,
+        &mut ComptimeIo::stdout(),
+        &mut CheckState::default(),
         reuse_existing_module_declarations,
         &mut errors,
     );
@@ -469,7 +466,7 @@ pub(crate) fn process_workspace_for_single_file_change(
     package_cache.def_maps = context.def_maps;
     package_cache.crate_graph = context.crate_graph;
 
-    workspace_cache.file_manager = file_manager;
+    workspace_cache.file_manager = context.file_manager;
 
     state.workspace_cache.insert(root_dir.clone(), workspace_cache);
     state.package_cache.insert(root_dir.clone(), package_cache);
@@ -653,13 +650,6 @@ fn call_stack_frame_to_related_information(
     })
 }
 
-pub(super) fn on_exit(
-    _state: &mut LspState,
-    _params: (),
-) -> ControlFlow<Result<(), async_lsp::Error>> {
-    ControlFlow::Continue(())
-}
-
 #[cfg(test)]
 mod notification_tests {
     use crate::test_utils;
@@ -669,13 +659,32 @@ mod notification_tests {
         InlayHintLabel, InlayHintParams, Position, Range, TextDocumentContentChangeEvent,
         TextDocumentIdentifier, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
     };
-    use tokio::test;
 
     #[test]
-    async fn test_caches_open_files() {
+    fn test_did_change_with_empty_content_changes_is_ignored() {
+        let src = "fn main() {}";
+        let (mut state, noir_text_document) =
+            test_utils::init_lsp_server_with_inline_source("inlay_hints", "src/main.nr", src);
+
+        let result = on_did_change_text_document(
+            &mut state,
+            DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: noir_text_document,
+                    version: 1,
+                },
+                content_changes: vec![],
+            },
+        );
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_caches_open_files() {
         // Open the document with empty text.
         let (mut state, noir_text_document) =
-            test_utils::init_lsp_server_with_inline_source("inlay_hints", "src/main.nr", "").await;
+            test_utils::init_lsp_server_with_inline_source("inlay_hints", "src/main.nr", "");
 
         // Then change the in-memory text to "global a = true;" and verify subsequent requests
         // see the new content, not what's on disk.
@@ -708,7 +717,6 @@ mod notification_tests {
                 },
             },
         )
-        .await
         .expect("Could not execute on_inlay_hint_request")
         .unwrap();
 

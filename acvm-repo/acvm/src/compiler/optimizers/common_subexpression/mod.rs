@@ -60,7 +60,7 @@
 //! ### `redundant_range`
 //!
 //! The 'range optimization' pass, from the optimizers module, will remove any redundant range opcodes.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use acir::{
     AcirField,
@@ -71,7 +71,6 @@ use acir::{
     },
     native_types::{Expression, Witness},
 };
-use indexmap::IndexMap;
 
 mod csat;
 mod merge_expressions;
@@ -178,7 +177,7 @@ fn transform_internal_once<F: AcirField>(
     let mut next_witness_index = max_witness(&acir).witness_index() + 1;
     // maps a normalized expression to the intermediate variable which represents the expression, along with its 'norm'
     // the 'norm' is simply the value of the first non-zero coefficient in the expression, taken from the linear terms, or quadratic terms if there is none.
-    let mut intermediate_variables: IndexMap<Expression<F>, (F, Witness)> = IndexMap::new();
+    let mut intermediate_variables = csat::IntermediateVariables::<F>::default();
     for (index, opcode) in acir.opcodes.into_iter().enumerate() {
         match opcode {
             Opcode::AssertZero(arith_expr) => {
@@ -261,14 +260,8 @@ fn transform_internal_once<F: AcirField>(
     // 2. Eliminate intermediate variables, when they are used in exactly two arithmetic opcodes.
     let mut merge_optimizer = MergeExpressionsOptimizer::new();
 
-    let (opcodes, new_acir_opcode_positions) =
-        merge_optimizer.eliminate_intermediate_variable(&acir, new_acir_opcode_positions);
-
-    acir = Circuit {
-        opcodes,
-        // The optimizer does not add new public inputs
-        ..acir
-    };
+    let (acir, new_acir_opcode_positions) =
+        merge_optimizer.eliminate_intermediate_variable(acir, new_acir_opcode_positions);
 
     // 3. Remove redundant range constraints.
     // The `MergeOptimizer` can merge two witnesses which have range opcodes applied to them
@@ -278,6 +271,34 @@ fn transform_internal_once<F: AcirField>(
         range_optimizer.replace_redundant_ranges(new_acir_opcode_positions);
 
     (acir, new_acir_opcode_positions)
+}
+
+/// Memoized field-element inverses for the sub-passes that scale expressions by a coefficient.
+///
+/// A modular inversion costs far more than a multiplication, and the same coefficients recur
+/// throughout a circuit (e.g. constant matrices, powers of two), so each inverse is computed once.
+/// Dividing by ±1 needs no inverse at all.
+#[derive(Default)]
+struct InverseCache<F: AcirField> {
+    inverses: HashMap<F, F>,
+}
+
+impl<F: AcirField> InverseCache<F> {
+    /// Returns `a⁻¹`, or zero if `a` is zero (as [`AcirField::inverse`] does).
+    fn inverse(&mut self, a: F) -> F {
+        *self.inverses.entry(a).or_insert_with(|| a.inverse())
+    }
+
+    /// Returns `numerator / denominator`, the same field element as the `/` operator.
+    fn divide(&mut self, numerator: F, denominator: F) -> F {
+        if denominator == F::one() {
+            numerator
+        } else if denominator == -F::one() {
+            -numerator
+        } else {
+            numerator * self.inverse(denominator)
+        }
+    }
 }
 
 /// Find the witness with the highest ID in the circuit.
@@ -402,6 +423,12 @@ where
     fn fold_blackbox<F: AcirField>(&mut self, call: &BlackBoxFuncCall<F>) {
         match call {
             BlackBoxFuncCall::AES128Encrypt { inputs, iv, key, outputs } => {
+                self.fold_inputs(inputs.as_slice());
+                self.fold_inputs(iv.as_slice());
+                self.fold_inputs(key.as_slice());
+                self.fold_many(outputs.iter());
+            }
+            BlackBoxFuncCall::AES256Encrypt { inputs, iv, key, outputs } => {
                 self.fold_inputs(inputs.as_slice());
                 self.fold_inputs(iv.as_slice());
                 self.fold_inputs(key.as_slice());

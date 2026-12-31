@@ -225,26 +225,31 @@ fn constant_index(dfg: &DataFlowGraph, index: ValueId) -> Option<u32> {
     dfg.get_numeric_constant(index)?.try_to_u32()
 }
 
-/// Asserts the invariant the cross-block `array_get` cache relies on: a non-trivial side-effects
-/// predicate is confined to a single block.
+/// Pre-check for [`Function::array_get_optimization`].
 ///
-/// This holds exactly when a multi-block function contains no `enable_side_effects` instruction
-/// (those appear only after flattening, which collapses the function to a single block). SSA
-/// validation enforces this at construction but not between passes, so guard it here too: a breach
-/// means the cross-block cache can no longer be trusted, and asserting it once up front catches a
-/// future pipeline change that breaks the invariant rather than letting it silently emit an unsound
-/// fold.
+/// Panics if:
+///   - Any `ArraySet` has `mutable: true` (the pass assumes value semantics for `array_set`).
+///   - A multi-block function contains an `enable_side_effects` instruction (the cross-block
+///     cache assumes a non-trivial side-effects predicate is confined to a single block).
 #[cfg(debug_assertions)]
 fn array_get_optimization_pre_check(func: &Function) {
-    // The pass runs both before flattening (several blocks, but no `enable_side_effects` yet) and
-    // after it (a single block that may carry `enable_side_effects`). A single-block function
-    // trivially confines any predicate to that block, so only a multi-block function can break the
-    // invariant — and a well-formed one predates flattening and has no `enable_side_effects` at all.
-    if func.reachable_blocks().len() > 1 {
-        super::checks::for_each_instruction(func, |instruction, _| {
+    let is_multi_block = func.reachable_blocks().len() > 1;
+
+    super::checks::for_each_instruction(func, |instruction, _| {
+        // A mutable `array_set` writes in place, so the input array's backing store changes.
+        // The cache in this pass is keyed by ValueId and assumes distinct values have distinct
+        // storage, which a mutable set violates. In the production pipeline this never fires
+        // because `mutable_array_set_optimization` (the sole producer of the flag) runs last.
+        super::checks::assert_not_mutable_array_set(instruction);
+
+        // The pass runs both before flattening (several blocks, but no `enable_side_effects`
+        // yet) and after it (a single block that may carry `enable_side_effects`). A
+        // single-block function trivially confines any predicate to that block, so only a
+        // multi-block function can break the invariant.
+        if is_multi_block {
             super::checks::assert_not_enable_side_effects(instruction);
-        });
-    }
+        }
+    });
 }
 
 /// The result of the `array_get` optimization.
@@ -339,8 +344,8 @@ pub(crate) fn try_optimize_array_get_from_previous_instructions(
                 }
                 _ => (),
             }
-        } else if let Value::Param { typ: Type::Array(_, length), .. } = &dfg[array_id]
-            && target_index_u32 < length.0
+        } else if let Value::Param { typ: typ @ Type::Array(_, length), .. } = &dfg[array_id]
+            && target_index_u32 < (*length * typ.element_size()).0
         {
             // There's no optimization if we end up getting from the original array
             if array_id == original_array_id {
@@ -639,6 +644,47 @@ mod tests {
           b0(v0: [Field; 2]):
             v1 = array_set v0, index u32 0, value Field 1
             v2 = array_get v1, index u32 2 -> Field
+            return v2
+        }
+        ";
+        assert_ssa_does_not_change(src, Ssa::array_get_optimization);
+    }
+
+    #[test]
+    fn optimizes_array_get_from_array_set_to_array_get_from_composite_param() {
+        // `array_get` indices are semi-flattened: in `[(Field, u32); 2]`, indices 2 and 3 are the
+        // fields of the last element. They are in bounds even though they are not less than the
+        // element count.
+        let src = "
+        acir(inline) fn main f0 {
+          b0(v0: [(Field, u32); 2]):
+            v1 = array_set v0, index u32 0, value Field 5
+            v2 = array_get v1, index u32 2 -> Field
+            v3 = array_get v1, index u32 3 -> u32
+            return v2, v3
+        }
+        ";
+        let ssa = Ssa::from_str(src).unwrap();
+
+        let ssa = ssa.array_get_optimization();
+        assert_ssa_snapshot!(ssa, @r"
+        acir(inline) fn main f0 {
+          b0(v0: [(Field, u32); 2]):
+            v3 = array_set v0, index u32 0, value Field 5
+            v5 = array_get v0, index u32 2 -> Field
+            v7 = array_get v0, index u32 3 -> u32
+            return v5, v7
+        }
+        ");
+    }
+
+    #[test]
+    fn does_not_resolve_array_get_beyond_composite_param_length() {
+        let src = "
+        acir(inline) fn main f0 {
+          b0(v0: [(Field, u32); 2]):
+            v1 = array_set v0, index u32 0, value Field 1
+            v2 = array_get v1, index u32 4 -> Field
             return v2
         }
         ";

@@ -1,5 +1,6 @@
 [package]
 name = "noir_debugger"
+publish = false
 description = "Debugger for Noir"
 version.workspace = true
 authors.workspace = true
@@ -9,9 +10,6 @@ license.workspace = true
 
 [lints]
 workspace = true
-
-[build-dependencies]
-build-data.workspace = true
 
 [dependencies]
 acvm.workspace = true
@@ -29,6 +27,5 @@ bn254_blackbox_solver.workspace = true
 
 
 [dev-dependencies]
-assert_cmd = "2.2.2"
 rexpect = "0.7"
 tempfile.workspace = true

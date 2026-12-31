@@ -26,6 +26,7 @@ mod acir_context;
 mod arrays;
 mod call;
 mod shared_context;
+mod side_effects;
 pub(crate) mod ssa;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -38,6 +39,7 @@ use crate::errors::{InternalError, RuntimeError};
 use crate::ssa::{
     function_builder::data_bus::DataBus,
     ir::{
+        basic_block::BasicBlockId,
         dfg::{DataFlowGraph, MAX_ELEMENTS},
         function::{Function, RuntimeType},
         instruction::{
@@ -53,6 +55,7 @@ use crate::ssa::{
 use crate::{acir::shared_context::SharedContext, brillig::BrilligOptions};
 
 use acir_context::{AcirContext, BrilligStdLib};
+use side_effects::{PredicateContract, SideEffectsLatch, Unpredicated};
 use types::{AcirType, AcirVar};
 pub use {acir_context::GeneratedAcir, ssa::Artifacts};
 
@@ -67,9 +70,8 @@ struct Context<'a> {
     /// already exists for this Value, we return the `AcirVar`.
     ssa_values: HashMap<Id<Value>, AcirValue>,
 
-    /// The `AcirVar` that describes the condition belonging to the most recently invoked
-    /// `SideEffectsEnabled` instruction.
-    current_side_effects_enabled_var: AcirVar,
+    /// The condition belonging to the most recently invoked `SideEffectsEnabled` instruction.
+    side_effects: SideEffectsLatch,
 
     /// Manages and builds the `AcirVar`s to which the converted SSA values refer.
     acir_context: AcirContext<FieldElement>,
@@ -135,11 +137,11 @@ impl<'a> Context<'a> {
         brillig_options: &'a BrilligOptions,
     ) -> Context<'a> {
         let mut acir_context = AcirContext::new(brillig_stdlib);
-        let current_side_effects_enabled_var = acir_context.add_constant(FieldElement::one());
+        let side_effects = SideEffectsLatch::new(acir_context.add_constant(FieldElement::one()));
 
         Context {
             ssa_values: HashMap::default(),
-            current_side_effects_enabled_var,
+            side_effects,
             acir_context,
             initialized_arrays: HashSet::default(),
             memory_blocks: HashMap::default(),
@@ -259,7 +261,7 @@ impl<'a> Context<'a> {
             warnings.extend(self.convert_ssa_instruction(*instruction_id, dfg, ssa)?);
         }
         let (return_vars, return_warnings) =
-            self.convert_ssa_return(entry_block.unwrap_terminator(), dfg)?;
+            self.convert_ssa_return(entry_block.unwrap_terminator(), main_func.entry_block(), dfg)?;
 
         // This is a naive method of assigning the return values to their witnesses as
         // we're likely to get a number of constraints which are asserting one witness to be equal to another.
@@ -328,8 +330,9 @@ impl<'a> Context<'a> {
         // We specifically do not attempt execution of the brillig code being generated as this can result in it being
         // replaced with constraints on witnesses to the program outputs.
         let skip_output_range_checks = true;
+        let predicate = self.no_predicate(Unpredicated::UnconstrainedEntryPoint);
         let output_values = self.acir_context.brillig_call(
-            self.current_side_effects_enabled_var,
+            predicate,
             &code,
             inputs,
             outputs,
@@ -427,7 +430,7 @@ impl<'a> Context<'a> {
                 Ok(AcirValue::Var(make_var(self, *numeric_type)?, *numeric_type))
             }
             Type::Array(element_types, length) => {
-                let mut elements = im::Vector::new();
+                let mut elements = imbl::Vector::new();
 
                 for _ in 0..length.0 {
                     for element in element_types.iter() {
@@ -466,8 +469,26 @@ impl<'a> Context<'a> {
         Ok(acir_var)
     }
 
-    /// Converts an SSA instruction into its ACIR representation
+    /// Converts an SSA instruction into its ACIR representation, holding the lowering to the
+    /// instruction's [`PredicateContract`].
+    ///
+    /// The bracketing lives here rather than in the lowering itself so that no path through it can
+    /// skip the end-of-instruction check by returning early.
     fn convert_ssa_instruction(
+        &mut self,
+        instruction_id: InstructionId,
+        dfg: &DataFlowGraph,
+        ssa: &Ssa,
+    ) -> Result<Vec<SsaReport>, RuntimeError> {
+        self.side_effects.begin_instruction(PredicateContract::of(&dfg[instruction_id], dfg));
+        let warnings = self.convert_ssa_instruction_inner(instruction_id, dfg, ssa)?;
+        // Only checked once the lowering succeeded: one which bailed out may not have reached the
+        // path that reads the predicate.
+        self.side_effects.end_instruction();
+        Ok(warnings)
+    }
+
+    fn convert_ssa_instruction_inner(
         &mut self,
         instruction_id: InstructionId,
         dfg: &DataFlowGraph,
@@ -481,9 +502,9 @@ impl<'a> Context<'a> {
             Instruction::Binary(binary) => {
                 // Disable the side effects if the binary instruction does not require them
                 let predicate = if instruction.requires_acir_gen_predicate(dfg) {
-                    self.current_side_effects_enabled_var
+                    self.predicate()
                 } else {
-                    self.acir_context.add_constant(FieldElement::one())
+                    self.no_predicate(Unpredicated::CannotFail)
                 };
                 let result_acir_var = self.convert_ssa_binary(binary, dfg, predicate)?;
                 self.define_result_var(dfg, instruction_id, result_acir_var);
@@ -498,7 +519,7 @@ impl<'a> Context<'a> {
                 let lhs = self.convert_numeric_value(*lhs, dfg)?;
                 let rhs = self.convert_numeric_value(*rhs, dfg)?;
                 let assert_payload = self.convert_constrain_error(dfg, assert_message)?;
-                let predicate = self.current_side_effects_enabled_var;
+                let predicate = self.predicate();
                 self.acir_context.assert_neq_var(lhs, rhs, predicate, assert_payload)?;
             }
             Instruction::Cast(value_id, _) => {
@@ -523,7 +544,7 @@ impl<'a> Context<'a> {
             }
             Instruction::EnableSideEffectsIf { condition } => {
                 let acir_var = self.convert_numeric_value(*condition, dfg)?;
-                self.current_side_effects_enabled_var = acir_var;
+                self.set_predicate(acir_var);
             }
             Instruction::ArrayGet { .. } | Instruction::ArraySet { .. } => {
                 self.handle_array_operation(instruction_id, dfg)?;
@@ -632,6 +653,7 @@ impl<'a> Context<'a> {
     fn convert_ssa_return(
         &mut self,
         terminator: &TerminatorInstruction,
+        block_id: BasicBlockId,
         dfg: &DataFlowGraph,
     ) -> Result<(Vec<AcirVar>, Vec<SsaReport>), RuntimeError> {
         let (return_values, call_stack) = match terminator {
@@ -642,7 +664,23 @@ impl<'a> Context<'a> {
             TerminatorInstruction::JmpIf { .. } | TerminatorInstruction::Jmp { .. } => {
                 unreachable!("ICE: Program must have a singular return")
             }
-            TerminatorInstruction::Unreachable { .. } => return Ok((vec![], vec![])),
+            TerminatorInstruction::Unreachable { .. } => {
+                // The SSA interpreter treats reaching `unreachable` as an error. The
+                // constrained ACIR runtime has no `trap` opcode, so match those semantics
+                // by planting an unsatisfiable constraint: any prover that reaches this
+                // block cannot satisfy the circuit.
+                //
+                // Skip the redundant constraint when the block's last non-terminator
+                // instruction is already an always-failing constrain — the normal
+                // `remove_unreachable_instructions` producer emits exactly that shape,
+                // so on well-formed compiler output no extra opcode is needed.
+                if !dfg.block_ends_with_always_failing_constraint(block_id) {
+                    let one = self.acir_context.add_constant(FieldElement::one());
+                    self.acir_context
+                        .assert_zero_var(one, "Reached the unreachable".to_string())?;
+                }
+                return Ok((vec![], vec![]));
+            }
         };
 
         let mut has_constant_return = false;
@@ -659,8 +697,8 @@ impl<'a> Context<'a> {
         }
 
         let call_stack = dfg.call_stack_data.get_call_stack(call_stack);
-        let warnings = if has_constant_return {
-            vec![SsaReport::Warning(InternalWarning::ReturnConstant { call_stack })]
+        let warnings = if has_constant_return && !dfg.allow_constant_return {
+            vec![SsaReport::Warning(InternalWarning::ConstantReturn { call_stack })]
         } else {
             Vec::new()
         };
@@ -922,59 +960,175 @@ impl<'a> Context<'a> {
     }
 }
 
-/// Check post ACIR generation properties:
-/// * No empty `AssertZero` opcodes (asserting `0 == 0`) should be emitted.
-/// * No zero-length memory block should be initialized. An empty block has no slots to read or
-///   write, so a `MemoryInit` for it is dead weight that ACIR gen must never emit.
-/// * No memory opcodes should be laid down that write to the internal type sizes array.
-///   See [arrays] for more information on the type sizes array.
-/// * Every non-databus, non-empty memory block that is initialized is also referenced by at least
-///   one memory operation or Brillig memory-array input. A `MemoryInit` with
-///   no linked read/write is dead weight that ACIR gen should never emit: arrays are only promoted
-///   to a memory block on their first memory operation. Databus blocks (calldata/return data) are
-///   exempt as they are part of the circuit's ABI and are intentionally initialized even when
-///   unused. Zero-length blocks never reach this check (they are asserted against above and are
-///   never emitted), so the non-empty guard here is a belt-and-braces filter.
-/// * No `Call` or `BrilligCall` opcode is emitted with a compile-time zero predicate. Such a call is
-///   on a statically-dead branch and is never executed, so ACIR gen must resolve it to don't-care
-///   outputs rather than lay down an opcode whose predicate is known to be zero.
+/// Check post ACIR generation properties. Each property is an independent invariant verified by its
+/// own focused pass over the opcodes; see the individual functions for the rationale of each.
 #[cfg(debug_assertions)]
 fn acir_post_check(context: &Context<'_>, acir: &GeneratedAcir<FieldElement>) {
+    assert_no_trivial_assert_zero(acir);
+    assert_no_empty_memory_blocks(acir);
+    assert_no_writes_to_type_size_arrays(context, acir);
+    assert_constant_reads_are_folded(context, acir);
+    assert_initialized_blocks_are_used(acir);
+    assert_no_black_box_calls_with_zero_predicate(acir);
+}
+
+/// No blackbox call may carry a compile-time zero predicate. Such a call is statically disabled and
+/// must be resolved during ACIR gen: backends require a constant predicate to be true.
+#[cfg(debug_assertions)]
+fn assert_no_black_box_calls_with_zero_predicate(acir: &GeneratedAcir<FieldElement>) {
+    use acvm::acir::circuit::{
+        Opcode,
+        opcodes::{BlackBoxFuncCall, FunctionInput},
+    };
+    for opcode in acir.opcodes() {
+        let Opcode::BlackBoxFuncCall(call) = opcode else {
+            continue;
+        };
+        let predicate = match call {
+            BlackBoxFuncCall::EcdsaSecp256k1 { predicate, .. }
+            | BlackBoxFuncCall::EcdsaSecp256r1 { predicate, .. }
+            | BlackBoxFuncCall::MultiScalarMul { predicate, .. }
+            | BlackBoxFuncCall::EmbeddedCurveAdd { predicate, .. }
+            | BlackBoxFuncCall::RecursiveAggregation { predicate, .. } => predicate,
+            BlackBoxFuncCall::AES128Encrypt { .. }
+            | BlackBoxFuncCall::AES256Encrypt { .. }
+            | BlackBoxFuncCall::AND { .. }
+            | BlackBoxFuncCall::XOR { .. }
+            | BlackBoxFuncCall::RANGE { .. }
+            | BlackBoxFuncCall::Blake2s { .. }
+            | BlackBoxFuncCall::Blake3 { .. }
+            | BlackBoxFuncCall::Keccakf1600 { .. }
+            | BlackBoxFuncCall::Poseidon2Permutation { .. }
+            | BlackBoxFuncCall::Sha256Compression { .. } => continue,
+        };
+        assert_ne!(
+            *predicate,
+            FunctionInput::Constant(FieldElement::zero()),
+            "ICE: {} calls with a compile-time zero predicate should be resolved during ACIR gen, not emitted",
+            call.name()
+        );
+    }
+}
+
+/// No empty `AssertZero` opcodes (asserting `0 == 0`) should be emitted.
+#[cfg(debug_assertions)]
+fn assert_no_trivial_assert_zero(acir: &GeneratedAcir<FieldElement>) {
+    use acvm::acir::circuit::Opcode;
+    for opcode in acir.opcodes() {
+        if let Opcode::AssertZero(expr) = opcode {
+            assert!(
+                !expr.is_zero(),
+                "ICE: Empty AssertZero opcodes (0 == 0) should not be emitted"
+            );
+        }
+    }
+}
+
+/// No zero-length memory block should be initialized. An empty block has no slots to read or write,
+/// so a `MemoryInit` for it is dead weight that ACIR gen must never emit.
+#[cfg(debug_assertions)]
+fn assert_no_empty_memory_blocks(acir: &GeneratedAcir<FieldElement>) {
+    use acvm::acir::circuit::Opcode;
+    for opcode in acir.opcodes() {
+        if let Opcode::MemoryInit { init, .. } = opcode {
+            assert!(!init.is_empty(), "ICE: Zero-length memory blocks should not be initialized");
+        }
+    }
+}
+
+/// No memory opcode should write to an internal type sizes array. See [arrays] for more information
+/// on the type sizes array.
+#[cfg(debug_assertions)]
+fn assert_no_writes_to_type_size_arrays(context: &Context<'_>, acir: &GeneratedAcir<FieldElement>) {
+    use acvm::acir::circuit::Opcode;
+    use acvm::acir::circuit::opcodes::MemOpKind;
+    for opcode in acir.opcodes() {
+        if let Opcode::MemoryOp { block_id, op } = opcode
+            && op.operation == MemOpKind::Write
+            && context.element_type_sizes_blocks.values().any(|id| id == block_id)
+        {
+            panic!("ICE: Writes to the internal type sizes array are forbidden");
+        }
+    }
+}
+
+/// No `Read` at a constant index whose initialized value is itself a compile-time constant should be
+/// emitted on a block which has not yet been written to. Such a read is fully determined — it is that
+/// constant — so it should have been folded rather than laid down as a memory opcode; in particular a
+/// disabled access whose index the predicate gates to a constant slot must be resolved by
+/// [`Context::handle_disabled_array_operation`] instead.
+///
+/// Reads whose initialized value is a non-constant witness are exempt: forwarding that witness is a
+/// valid optimization but not one this invariant requires (e.g. `vector` intrinsics legitimately
+/// re-read freshly initialized blocks). An out-of-bounds constant index is likewise exempt: it has no
+/// initialized value and is deliberately deferred to a runtime bounds failure.
+#[cfg(debug_assertions)]
+fn assert_constant_reads_are_folded(context: &Context<'_>, acir: &GeneratedAcir<FieldElement>) {
+    use acvm::acir::circuit::Opcode;
+    use acvm::acir::circuit::opcodes::MemOpKind;
+
+    // The value of each witness which holds a compile-time constant.
+    let constant_witnesses: HashMap<Witness, FieldElement> =
+        context.acir_context.constant_witness_values().collect();
+    // The witnesses each block was initialized with.
+    let mut block_inits: HashMap<BlockId, &[Witness]> = HashMap::default();
+    // Blocks for which a `Write` has already been emitted: once written, the contents at a slot can
+    // no longer be resolved statically, so constant-index reads of them are legitimate.
+    let mut written_blocks: HashSet<BlockId> = HashSet::default();
+
+    for opcode in acir.opcodes() {
+        match opcode {
+            Opcode::MemoryInit { block_id, init, .. } => {
+                block_inits.insert(*block_id, init);
+            }
+            Opcode::MemoryOp { block_id, op } if op.operation == MemOpKind::Write => {
+                written_blocks.insert(*block_id);
+            }
+            Opcode::MemoryOp { block_id, op } => {
+                // The read resolves to a compile-time constant when its index is a constant,
+                // in-bounds slot whose initialized witness is itself a known constant.
+                let init_witness = constant_witnesses
+                    .get(&op.index)
+                    .and_then(AcirField::try_to_u64)
+                    .and_then(|index| block_inits.get(block_id)?.get(index as usize));
+                let read_resolves_to_constant =
+                    init_witness.is_some_and(|w| constant_witnesses.contains_key(w));
+                assert!(
+                    !read_resolves_to_constant || written_blocks.contains(block_id),
+                    "ICE: Read resolving to a compile-time constant on memory block {block_id} \
+                     which has no preceding write should be folded at compile time"
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every non-databus, non-empty memory block that is initialized is also referenced by at least one
+/// memory operation or Brillig memory-array input. A `MemoryInit` with no linked read/write is dead
+/// weight that ACIR gen should never emit: arrays are only promoted to a memory block on their first
+/// memory operation. Databus blocks (calldata/return data) are exempt as they are part of the
+/// circuit's ABI and are intentionally initialized even when unused. Zero-length blocks are also
+/// exempt: an empty block has no slots to read or write, so it can never be referenced by a memory
+/// operation, and the ACVM unused-memory optimizer strips these inert initializations regardless.
+#[cfg(debug_assertions)]
+fn assert_initialized_blocks_are_used(acir: &GeneratedAcir<FieldElement>) {
     use acvm::acir::circuit::Opcode;
     use acvm::acir::circuit::brillig::BrilligInputs;
-    use acvm::acir::circuit::opcodes::MemOpKind;
 
     let mut initialized_non_databus_blocks: HashSet<BlockId> = HashSet::default();
     let mut used_blocks: HashSet<BlockId> = HashSet::default();
 
     for opcode in acir.opcodes() {
         match opcode {
-            Opcode::AssertZero(expr) => {
-                assert!(
-                    !expr.is_zero(),
-                    "ICE: Empty AssertZero opcodes (0 == 0) should not be emitted"
-                );
-            }
+            Opcode::AssertZero(_) => {}
             Opcode::MemoryInit { block_id, block_type, init } => {
-                assert!(
-                    !init.is_empty(),
-                    "ICE: Zero-length memory blocks should not be initialized"
-                );
                 if !block_type.is_databus() && !init.is_empty() {
                     initialized_non_databus_blocks.insert(*block_id);
                 }
             }
-            Opcode::MemoryOp { block_id, op } => {
+            Opcode::MemoryOp { block_id, .. } => {
                 used_blocks.insert(*block_id);
-                if op.operation == MemOpKind::Write {
-                    // Check that we have no writes to the type size arrays
-                    let is_type_sizes_array =
-                        context.element_type_sizes_blocks.values().any(|id| id == block_id);
-                    assert!(
-                        !is_type_sizes_array,
-                        "ICE: Writes to the internal type sizes array are forbidden"
-                    );
-                }
             }
             Opcode::BrilligCall { inputs, predicate, .. } => {
                 assert!(

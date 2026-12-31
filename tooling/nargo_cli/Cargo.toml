@@ -1,5 +1,6 @@
 [package]
 name = "nargo_cli"
+publish = false
 description = "Noir's package manager"
 default-run = "nargo"
 version.workspace = true
@@ -13,19 +14,11 @@ workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
-[lib]
-name = "nargo_cli"
-path = "src/lib.rs"
-
 # Rename binary from `nargo_cli` to `nargo`
 [[bin]]
 name = "nargo"
 path = "src/main.rs"
 doc = false # Avoid conflicts with the `nargo` library when documenting. We just want to document the `nargo` library.
-
-[build-dependencies]
-build-data.workspace = true
-toml.workspace = true
 
 [dependencies]
 clap.workspace = true
@@ -101,7 +94,6 @@ predicates = "3"
 fm.workspace = true
 criterion.workspace = true
 pprof.workspace = true
-paste = "1.0.14"
 proptest.workspace = true
 regex.workspace = true
 serde.workspace = true

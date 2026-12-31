@@ -85,11 +85,15 @@ pub(super) fn run(args: InterpretCommand, ssa: Ssa) -> eyre::Result<()> {
             let result_as_string = vecmap(&result, ToString::to_string).join(", ");
             bail!(
                 "Interpreter produced an unexpected result.\nExpected result: {return_value_as_string}\nActual result: {result_as_string}"
-            )
+            );
         }
     }
 
-    if is_ok { Ok(()) } else { bail!("The interpreter encountered an error.") }
+    if is_ok {
+        Ok(())
+    } else {
+        bail!("The interpreter encountered an error.");
+    }
 }
 
 /// Derive an ABI description from the SSA parameters.
@@ -120,7 +124,12 @@ fn abi_from_ssa(ssa: &Ssa) -> Abi {
         .filter(|ts| !ts.is_empty())
         .map(|types| AbiReturnType { abi_type: abi_type_from_multi_ssa(&types), visibility });
 
-    Abi { parameters, return_type, error_types: Default::default() }
+    Abi {
+        abi_version: noirc_abi::ABI_VERSION,
+        parameters,
+        return_type,
+        error_types: Default::default(),
+    }
 }
 
 /// Create an ABI type from multiple SSA types, for example when multiple values are returned, or appear in arrays.

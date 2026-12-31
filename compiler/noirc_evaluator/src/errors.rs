@@ -58,8 +58,6 @@ pub enum RuntimeError {
     StaticAssertFailed { message: String, call_stack: CallStack },
     #[error("Nested vectors, i.e. vectors within an array or vector, are not supported")]
     NestedVector { call_stack: CallStack },
-    #[error("Big Integer modulus do no match")]
-    BigIntModulus { call_stack: CallStack },
     #[error("Vectors cannot be returned from an unconstrained runtime to a constrained runtime")]
     UnconstrainedVectorReturnToConstrained { call_stack: CallStack },
     #[error(
@@ -122,12 +120,14 @@ pub enum RuntimeError {
         "The return value has {num_witnesses} elements which exceeds the limit of {max_witnesses}"
     )]
     ReturnLimitExceeded { num_witnesses: usize, max_witnesses: usize, call_stack: CallStack },
+    #[error("Cannot call `std::verify_proof_with_type` in unconstrained context")]
+    RecursiveAggregationInUnconstrained { call_stack: CallStack },
+    #[error("`{name}` can only be called in unconstrained context")]
+    UnconstrainedOnlyIntrinsicInConstrained { name: String, call_stack: CallStack },
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Error)]
 pub enum InternalError {
-    #[error("ICE: Both expressions should have degree<=1")]
-    DegreeNotReduced { call_stack: CallStack },
     #[error("Try to get element from empty array")]
     EmptyArray { call_stack: CallStack },
     #[error("ICE: {message:?}")]
@@ -146,8 +146,7 @@ impl RuntimeError {
     fn call_stack(&self) -> &CallStack {
         match self {
             RuntimeError::InternalError(
-                InternalError::DegreeNotReduced { call_stack }
-                | InternalError::EmptyArray { call_stack }
+                InternalError::EmptyArray { call_stack }
                 | InternalError::General { call_stack, .. }
                 | InternalError::MissingArg { call_stack, .. }
                 | InternalError::NotAConstant { call_stack, .. }
@@ -164,7 +163,6 @@ impl RuntimeError {
             | RuntimeError::IntegerOutOfBounds { call_stack, .. }
             | RuntimeError::InvalidBlackBoxInputBitSize { call_stack, .. }
             | RuntimeError::NestedVector { call_stack, .. }
-            | RuntimeError::BigIntModulus { call_stack, .. }
             | RuntimeError::UnconstrainedVectorReturnToConstrained { call_stack }
             | RuntimeError::InvalidUnconstrainedDispatch { call_stack }
             | RuntimeError::ReturnedReferenceFromDynamicIf { call_stack }
@@ -177,7 +175,11 @@ impl RuntimeError {
             | RuntimeError::SsaValidationError { call_stack, .. }
             | RuntimeError::ArraySetAliasViolation { call_stack, .. }
             | RuntimeError::CallArgAliasViolation { call_stack, .. }
-            | RuntimeError::ReturnLimitExceeded { call_stack, .. } => call_stack,
+            | RuntimeError::ReturnLimitExceeded { call_stack, .. }
+            | RuntimeError::RecursiveAggregationInUnconstrained { call_stack }
+            | RuntimeError::UnconstrainedOnlyIntrinsicInConstrained { call_stack, .. } => {
+                call_stack
+            }
         }
     }
 }
