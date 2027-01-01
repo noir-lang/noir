@@ -1737,6 +1737,7 @@ impl Elaborator<'_> {
         let Some(typ) = self.path_resolution_item_to_type(
             &path_resolution.item,
             turbofish.clone(),
+            location,
             &mut errors,
         ) else {
             // Both callers pass a prefix already known to name a concrete type — the `Type` prefix
@@ -1956,6 +1957,24 @@ impl Elaborator<'_> {
         })
     }
 
+    /// Expands `alias_id` with `generics`, emitting [`TypeCheckError::CyclicType`] and returning
+    /// `None` if the alias refers to itself directly or through other aliases.
+    pub(super) fn expand_type_alias_with_cycle_check(
+        &mut self,
+        alias_id: crate::node_interner::TypeAliasId,
+        generics: &[Type],
+        location: Location,
+    ) -> Option<Type> {
+        let alias = self.interner.get_type_alias(alias_id);
+        let alias_type = Type::Alias(alias.clone(), generics.to_vec());
+        if alias_type.has_cyclic_alias() {
+            self.push_err(TypeCheckError::CyclicType { typ: alias_type, location });
+            None
+        } else {
+            Some(alias.borrow().get_type(generics))
+        }
+    }
+
     /// Resolves the head of a `Type::method` path to the concrete receiver [Type] whose methods we
     /// look up, applying any `turbofish` generics. Returns `None` (so the caller falls back to other
     /// resolution strategies) when the path doesn't name a type, type alias, or primitive type.
@@ -1963,6 +1982,7 @@ impl Elaborator<'_> {
         &mut self,
         item: &PathResolutionItem,
         turbofish: Option<Turbofish>,
+        location: Location,
         errors: &mut Vec<CompilationError>,
     ) -> Option<Type> {
         let typ = match item {
@@ -1978,9 +1998,8 @@ impl Elaborator<'_> {
                     turbofish,
                     errors,
                 );
-                let type_alias = self.interner.get_type_alias(*type_alias_id);
-                let type_alias = type_alias.borrow();
-                type_alias.get_type(&generics)
+                self.expand_type_alias_with_cycle_check(*type_alias_id, &generics, location)
+                    .unwrap_or(Type::Error)
             }
             PathResolutionItem::PrimitiveType(primitive_type) => {
                 let (typ, _) = self.instantiate_primitive_type_with_turbofish(

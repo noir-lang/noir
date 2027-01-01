@@ -1502,10 +1502,20 @@ impl Elaborator<'_> {
 /// Instantiate the [Type] aliased by the [TypeAlias] with the given generic arguments,
 /// recursively expanding aliases-of-aliases, returning the concrete innermost type.
 fn alias_concrete_type(type_alias: &TypeAlias, generics: &[Type]) -> Type {
-    match type_alias.get_type(generics) {
-        Type::Alias(type_alias, generics) => alias_concrete_type(&type_alias.borrow(), &generics),
-        typ => typ,
+    let mut visited = rustc_hash::FxHashSet::default();
+    if !visited.insert(type_alias.id) {
+        return Type::Error;
     }
+
+    let mut current = type_alias.get_type(generics);
+    while let Type::Alias(next_alias, next_generics) = current {
+        let next = next_alias.borrow();
+        if !visited.insert(next.id) {
+            return Type::Error;
+        }
+        current = next.get_type(&next_generics);
+    }
+    current
 }
 
 /// Returns the name of the data type a [Type] resolves to, looking through a `Forall` quantifier.
