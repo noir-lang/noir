@@ -1,12 +1,14 @@
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::BTreeSet,
+    rc::Rc,
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError},
 };
 
 use acvm::FieldElement;
 use itertools::Itertools;
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 #[cfg(test)]
 use proptest_derive::Arbitrary;
@@ -1340,14 +1342,6 @@ impl TypeVariable {
             Some(original_type_var_id),
         ))
     }
-
-    /// See [`Type::has_cyclic_alias`] for more detail
-    pub(crate) fn has_cyclic_alias(&self, type_recursion_context: TypeRecursionContext) -> bool {
-        match self.binding() {
-            TypeBinding::Bound(typ) => typ.has_cyclic_alias_helper(type_recursion_context),
-            TypeBinding::Unbound(_, _) => false,
-        }
-    }
 }
 
 /// The binding a `TypeVariable` holds: either bound to some type, or unbound.
@@ -1796,56 +1790,231 @@ impl Type {
         }
     }
 
-    /// Determines if a type contains a self referring alias by tracking visited `TypeAliasId`.
+    /// Determines if a type contains a self-referring alias by tracking active aliases along each
+    /// expansion path while evaluating generic arguments in the lexical scope of their caller.
     pub fn has_cyclic_alias(&self) -> bool {
-        self.has_cyclic_alias_helper(TypeRecursionContext::default())
-    }
-
-    /// `aliases` is a mutable set of `TypeAliasId` to track visited aliases
-    fn has_cyclic_alias_helper(&self, mut type_recursion_context: TypeRecursionContext) -> bool {
-        match self {
-            Type::NamedGeneric(NamedGeneric { type_var, .. }) | Type::TypeVariable(type_var) => {
-                type_var.has_cyclic_alias(type_recursion_context.recur())
-            }
-            Type::Alias(def, generics) => {
-                let alias_id = def.borrow().id;
-                if type_recursion_context.insert_alias(alias_id, generics.clone()) {
-                    def.borrow()
-                        .get_type(generics)
-                        .has_cyclic_alias_helper(type_recursion_context.recur())
-                } else {
-                    true
-                }
-            }
-            Type::DataType(s, args) => {
-                let data_type = s.borrow();
-                if type_recursion_context.insert_data_type(data_type.id, args.clone()) {
-                    data_type.get_fields(args).unwrap_or_else(Vec::new).iter().any(
-                        |(_name, field, _visibility)| {
-                            field.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-                        },
-                    ) || data_type.get_variants(args).unwrap_or_else(Vec::new).iter().any(
-                        |(_name, variant)| {
-                            variant.iter().any(|variant_field| {
-                                variant_field
-                                    .has_cyclic_alias_helper(type_recursion_context.clone().recur())
-                            })
-                        },
-                    )
-                } else {
-                    false
-                }
-            }
-            Type::Forall(typevars, typ) => {
-                typevars
-                    .iter()
-                    .any(|typevar| typevar.has_cyclic_alias(type_recursion_context.clone().recur()))
-                    || typ.has_cyclic_alias_helper(type_recursion_context.recur())
-            }
-            structural_type!() => self.any_child(|child| {
-                child.has_cyclic_alias_helper(type_recursion_context.clone().recur())
-            }),
+        #[derive(Clone, Default)]
+        struct AliasCheckEnv {
+            bindings: Option<Rc<AliasBinding>>,
+            active_aliases: Option<Rc<ActiveIdNode<TypeAliasId>>>,
+            active_data_types: Option<Rc<ActiveIdNode<TypeId>>>,
+            depth: u32,
         }
+
+        struct AliasBinding {
+            id: TypeVariableId,
+            thunk: Rc<AliasThunk>,
+            prev: Option<Rc<AliasBinding>>,
+        }
+
+        struct AliasThunk {
+            typ: Type,
+            env: AliasCheckEnv,
+            verified_safe: Cell<bool>,
+        }
+
+        struct ActiveIdNode<T> {
+            id: T,
+            prev: Option<Rc<ActiveIdNode<T>>>,
+        }
+
+        fn contains_id<T: PartialEq>(mut list: Option<&ActiveIdNode<T>>, target: T) -> bool {
+            while let Some(node) = list {
+                if node.id == target {
+                    return true;
+                }
+                list = node.prev.as_deref();
+            }
+            false
+        }
+
+        impl AliasCheckEnv {
+            fn lookup_binding(&self, target: TypeVariableId) -> Option<Rc<AliasThunk>> {
+                let mut current = self.bindings.as_deref();
+                while let Some(binding) = current {
+                    if binding.id == target {
+                        return Some(binding.thunk.clone());
+                    }
+                    current = binding.prev.as_deref();
+                }
+                None
+            }
+
+            fn bind_generics(
+                &self,
+                generics: &ResolvedGenerics,
+                thunks: &[Rc<AliasThunk>],
+            ) -> Self {
+                let mut bindings = None;
+                for (param, thunk) in generics.iter().zip(thunks.iter()) {
+                    bindings = Some(Rc::new(AliasBinding {
+                        id: param.type_var.id(),
+                        thunk: thunk.clone(),
+                        prev: bindings,
+                    }));
+                }
+                Self {
+                    bindings,
+                    active_aliases: self.active_aliases.clone(),
+                    active_data_types: self.active_data_types.clone(),
+                    depth: self.depth + 1,
+                }
+            }
+
+            fn with_alias(&self, id: TypeAliasId) -> Self {
+                Self {
+                    bindings: self.bindings.clone(),
+                    active_aliases: Some(Rc::new(ActiveIdNode {
+                        id,
+                        prev: self.active_aliases.clone(),
+                    })),
+                    active_data_types: self.active_data_types.clone(),
+                    depth: self.depth,
+                }
+            }
+
+            fn with_data_type(&self, id: TypeId) -> Self {
+                Self {
+                    bindings: self.bindings.clone(),
+                    active_aliases: self.active_aliases.clone(),
+                    active_data_types: Some(Rc::new(ActiveIdNode {
+                        id,
+                        prev: self.active_data_types.clone(),
+                    })),
+                    depth: self.depth,
+                }
+            }
+        }
+
+        struct State<'a> {
+            safe_zero_arg_aliases: &'a mut HashSet<TypeAliasId>,
+            hit_data_type_cycle: bool,
+        }
+
+        fn make_thunks(args: &[Type], env: &AliasCheckEnv) -> Vec<Rc<AliasThunk>> {
+            args.iter()
+                .map(|arg| {
+                    Rc::new(AliasThunk {
+                        typ: arg.clone(),
+                        env: env.clone(),
+                        verified_safe: Cell::new(false),
+                    })
+                })
+                .collect()
+        }
+
+        fn check_thunk(thunk: &AliasThunk, state: &mut State<'_>) -> bool {
+            if thunk.verified_safe.get() {
+                return false;
+            }
+            if check_type(&thunk.typ, &thunk.env, state) {
+                return true;
+            }
+            thunk.verified_safe.set(true);
+            false
+        }
+
+        fn check_var(var: &TypeVariable, env: &AliasCheckEnv, state: &mut State<'_>) -> bool {
+            match var.binding() {
+                TypeBinding::Bound(bound) => check_type(bound, env, state),
+                TypeBinding::Unbound(id, _) => {
+                    if let Some(thunk) = env.lookup_binding(*id) {
+                        check_thunk(&thunk, state)
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+
+        fn check_type(typ: &Type, env: &AliasCheckEnv, state: &mut State<'_>) -> bool {
+            const MAX_ALIAS_CHECK_DEPTH: u32 = 1024;
+            if env.depth >= MAX_ALIAS_CHECK_DEPTH {
+                return false;
+            }
+
+            match typ {
+                Type::NamedGeneric(NamedGeneric { type_var, .. })
+                | Type::TypeVariable(type_var) => check_var(type_var, env, state),
+                Type::Alias(def, args) => {
+                    let (alias_id, def_generics, body) = {
+                        let borrowed = def.borrow();
+                        (borrowed.id, borrowed.generics.clone(), borrowed.typ.clone())
+                    };
+
+                    if contains_id(env.active_aliases.as_deref(), alias_id) {
+                        return true;
+                    }
+
+                    let is_zero_arg = args.is_empty() && def_generics.is_empty();
+                    if is_zero_arg && state.safe_zero_arg_aliases.contains(&alias_id) {
+                        return false;
+                    }
+
+                    let thunks = make_thunks(args, env);
+                    if thunks.iter().any(|thunk| check_thunk(thunk, state)) {
+                        return true;
+                    }
+
+                    let body_env = env.with_alias(alias_id).bind_generics(&def_generics, &thunks);
+                    let mut body_state = State {
+                        safe_zero_arg_aliases: state.safe_zero_arg_aliases,
+                        hit_data_type_cycle: false,
+                    };
+                    let is_cyclic = check_type(&body, &body_env, &mut body_state);
+                    state.hit_data_type_cycle |= body_state.hit_data_type_cycle;
+                    if !is_cyclic && is_zero_arg && !body_state.hit_data_type_cycle {
+                        state.safe_zero_arg_aliases.insert(alias_id);
+                    }
+                    is_cyclic
+                }
+                Type::DataType(def, args) => {
+                    let (data_id, def_generics, fields, variants) = {
+                        let borrowed = def.borrow();
+                        (
+                            borrowed.id,
+                            borrowed.generics.clone(),
+                            borrowed.get_fields_as_written(),
+                            borrowed.get_variants_as_written(),
+                        )
+                    };
+
+                    let thunks = make_thunks(args, env);
+                    if thunks.iter().any(|thunk| check_thunk(thunk, state)) {
+                        return true;
+                    }
+
+                    if contains_id(env.active_data_types.as_deref(), data_id) {
+                        state.hit_data_type_cycle = true;
+                        return false;
+                    }
+
+                    let body_env =
+                        env.with_data_type(data_id).bind_generics(&def_generics, &thunks);
+                    fields
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|field| check_type(&field.typ, &body_env, state))
+                        || variants.unwrap_or_default().iter().any(|variant| {
+                            variant.params.iter().any(|param| check_type(param, &body_env, state))
+                        })
+                }
+                Type::Forall(typevars, body) => {
+                    typevars.iter().any(|typevar| check_var(typevar, env, state))
+                        || check_type(body, env, state)
+                }
+                structural_type!() => {
+                    let mut next_env = env.clone();
+                    next_env.depth += 1;
+                    typ.any_child(|child| check_type(child, &next_env, state))
+                }
+            }
+        }
+
+        let mut safe_zero_arg_aliases = HashSet::default();
+        let mut state =
+            State { safe_zero_arg_aliases: &mut safe_zero_arg_aliases, hit_data_type_cycle: false };
+        check_type(self, &AliasCheckEnv::default(), &mut state)
     }
 
     /// Unifies self and other kinds or fails with a Kind error
@@ -4063,5 +4232,31 @@ mod tests {
         );
         let actual = Type::TypeVariable(bound_to_g).substitute_and_follow_bindings(&bindings);
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn has_cyclic_alias_handles_deep_diamond_aliases_linearly() {
+        let mut modules = noirc_arena::Arena::default();
+        let module_id = ModuleId {
+            krate: crate::graph::CrateId::Root(0),
+            local_id: crate::hir::def_map::LocalModuleId::new(modules.insert(())),
+        };
+        let mut current = Type::FieldElement;
+        for i in 0..40 {
+            let name = Ident::new(format!("D{i}"), Location::dummy());
+            let body = Type::Tuple(vec![current.clone(), current]);
+            let alias = TypeAlias::new(
+                TypeAliasId(i),
+                name,
+                Location::dummy(),
+                body,
+                Vec::new(),
+                ItemVisibility::Public,
+                false,
+                module_id,
+            );
+            current = Type::Alias(Shared::new(alias), Vec::new());
+        }
+        assert!(!current.has_cyclic_alias());
     }
 }

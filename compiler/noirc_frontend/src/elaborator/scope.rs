@@ -384,15 +384,14 @@ impl Elaborator<'_> {
             Ok(PathResolutionItem::TypeAlias(alias_id)) => {
                 let alias = self.interner.get_type_alias(alias_id);
                 self.check_comptime_type_in_non_comptime_item(
-                    &Type::Alias(alias.clone(), Vec::new()),
+                    &Type::Alias(alias, Vec::new()),
                     location,
                 );
                 let mut errors = Vec::new();
                 let generics =
                     self.resolve_type_alias_id_turbofish_generics(alias_id, turbofish, &mut errors);
                 self.push_errors(errors);
-                let typ = alias.borrow().get_type(&generics);
-                Some(typ)
+                self.expand_type_alias_with_cycle_check(alias_id, &generics, location)
             }
             Ok(other) => {
                 self.push_err(ResolverError::Expected {

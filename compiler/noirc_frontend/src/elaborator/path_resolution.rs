@@ -1393,20 +1393,33 @@ enum TypeAliasTarget {
 }
 
 fn get_type_alias_target(type_alias: &Shared<TypeAlias>) -> Option<TypeAliasTarget> {
-    let type_alias = type_alias.borrow();
+    let mut visited = rustc_hash::FxHashSet::default();
+    let mut current = type_alias.clone();
 
-    match &type_alias.typ {
-        Type::DataType(type_id, _generics) => {
-            Some(TypeAliasTarget::Module(type_id.borrow().id.module_id()))
+    loop {
+        let id = current.borrow().id;
+        if !visited.insert(id) {
+            return None;
         }
-        Type::Alias(type_alias, _generics) => get_type_alias_target(type_alias),
-        Type::Error => None,
-        other => {
-            if PrimitiveType::from_type(other).is_some() {
-                Some(TypeAliasTarget::Primitive(other.clone()))
-            } else {
-                None
+
+        let next = {
+            let alias = current.borrow();
+            match &alias.typ {
+                Type::DataType(type_id, _generics) => {
+                    return Some(TypeAliasTarget::Module(type_id.borrow().id.module_id()));
+                }
+                Type::Alias(next_alias, _generics) => next_alias.clone(),
+                Type::Error => return None,
+                other => {
+                    return if PrimitiveType::from_type(other).is_some() {
+                        Some(TypeAliasTarget::Primitive(other.clone()))
+                    } else {
+                        None
+                    };
+                }
             }
-        }
+        };
+
+        current = next;
     }
 }

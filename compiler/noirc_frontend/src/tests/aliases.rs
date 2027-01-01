@@ -1472,3 +1472,126 @@ fn placeholder_numeric_type_alias_type() {
     "#;
     check_errors(src);
 }
+
+#[test]
+fn expanding_generic_type_alias_is_rejected() {
+    let src = r#"
+    type Wrap<T> = Wrap<(T, T)>;
+
+    fn main(x: Field) -> pub Field {
+        let _y: Wrap<Field> = 1;
+                ^^^^ Binding `Wrap<Field>` here to the `_` inside would create a cyclic type
+                ~~~~ Cyclic types have unlimited size and are prohibited in Noir
+        x
+    }
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn expanding_generic_type_alias_in_parameter_is_rejected() {
+    let src = r#"
+    type Wrap<T> = Wrap<(T, T)>;
+
+    fn main(_y: Wrap<Field>) {}
+                ^^^^ Binding `Wrap<Field>` here to the `_` inside would create a cyclic type
+                ~~~~ Cyclic types have unlimited size and are prohibited in Noir
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn linearly_growing_generic_type_alias_is_rejected() {
+    let src = r#"
+    type Grow<T> = Grow<[T; 2]>;
+
+    fn main(_y: Grow<Field>) {}
+                ^^^^ Binding `Grow<Field>` here to the `_` inside would create a cyclic type
+                ~~~~ Cyclic types have unlimited size and are prohibited in Noir
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn expanding_generic_type_alias_through_helper_alias_is_rejected() {
+    let src = r#"
+    type Id<T> = T;
+    type Wrap<T> = Id<Wrap<(T, T)>>;
+
+    fn main(_y: Wrap<Field>) {}
+                ^^^^ Binding `Wrap<Field>` here to the `_` inside would create a cyclic type
+                ~~~~ Cyclic types have unlimited size and are prohibited in Noir
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn expanding_generic_type_alias_through_struct_is_rejected() {
+    let src = r#"
+    struct Container<T> {
+        value: T,
+    }
+    type Wrap<T> = Container<Wrap<(T, T)>>;
+
+    fn main(_y: Wrap<Field>) {}
+                ^^^^ Binding `Wrap<Field>` here to the `_` inside would create a cyclic type
+                ~~~~ Cyclic types have unlimited size and are prohibited in Noir
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn expanding_generic_type_alias_in_unused_generic_arg_is_rejected() {
+    let src = r#"
+    type Drop<T> = Field;
+    type Loop<T> = Drop<Loop<(T, T)>>;
+
+    fn main(_y: Loop<Field>) {}
+                ^^^^ Binding `Loop<Field>` here to the `_` inside would create a cyclic type
+                ~~~~ Cyclic types have unlimited size and are prohibited in Noir
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn expanding_generic_type_alias_method_path_does_not_stack_overflow() {
+    let src = r#"
+    type Wrap<T> = Wrap<(T, T)>;
+
+    fn main() {
+        let _ = Wrap::<Field>::foo();
+                ^^^^^^^^^^^^^^^^^^ Binding `Wrap<Field>` here to the `_` inside would create a cyclic type
+                ~~~~~~~~~~~~~~~~~~ Cyclic types have unlimited size and are prohibited in Noir
+                               ^^^ Could not resolve 'foo' in path
+    }
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn expanding_generic_type_alias_in_struct_constructor_is_rejected() {
+    let src = r#"
+    type Wrap<T> = Wrap<(T, T)>;
+
+    fn main() {
+        let _ = Wrap::<Field> { x: 1 };
+                ^^^^^^^^^^^^^ Binding `Wrap<Field>` here to the `_` inside would create a cyclic type
+                ~~~~~~~~~~~~~ Cyclic types have unlimited size and are prohibited in Noir
+    }
+    "#;
+    check_errors(src);
+}
+
+#[test]
+fn nested_valid_generic_type_aliases_are_allowed() {
+    let src = r#"
+    type Pair<T> = (T, T);
+    type Outer<T> = Pair<T>;
+
+    fn main() {
+        let _a: Pair<Pair<Field>> = ((1, 2), (3, 4));
+        let _b: Outer<Outer<Field>> = ((1, 2), (3, 4));
+    }
+    "#;
+    assert_no_errors(src);
+}
