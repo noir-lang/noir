@@ -328,6 +328,30 @@ pub mod stdlib_src {
         }
     ";
 
+    pub const AS_VECTOR: &str = "
+        impl<T, let N: u32> [T; N] {
+            #[builtin(as_vector)]
+            pub fn as_vector(self) -> [T] {}
+        }
+    ";
+
+    /// Requires [`EQ`] to be included alongside this snippet.
+    pub const AS_CTSTRING: &str = "
+        pub trait AsCtString {
+            comptime fn as_ctstring(self) -> CtString;
+        }
+
+        impl<let N: u32> AsCtString for str<N> {
+            #[builtin(str_as_ctstring)]
+            comptime fn as_ctstring(self) -> CtString {}
+        }
+
+        impl Eq for CtString {
+            #[builtin(ctstring_eq)]
+            comptime fn eq(self, other: Self) -> bool {}
+        }
+    ";
+
     pub const CHECKED_TRANSMUTE: &str = "
         #[builtin(checked_transmute)]
         pub fn checked_transmute<T, U>(value: T) -> U {}

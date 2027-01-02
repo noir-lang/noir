@@ -976,6 +976,32 @@ impl NodeInterner {
         self.field_indices.insert(expr_id, index);
     }
 
+    /// Moves expression-keyed side-table metadata from `from` to a fresh [`ExprId`] `to`.
+    ///
+    /// Used when an expression node is relocated to `to` and `from` is replaced in place
+    /// with a wrapping expression (such as an implicit coercion call). Error markers are
+    /// copied to `to` while remaining on `from` so the wrapping expression also halts
+    /// comptime evaluation.
+    pub(crate) fn move_expr_metadata(&mut self, from: ExprId, to: ExprId) {
+        if from == to {
+            return;
+        }
+        if let Some(index) = self.field_indices.remove(&from) {
+            self.field_indices.insert(to, index);
+        }
+        if let Some(bindings) = self.instantiation_bindings.remove(&from) {
+            self.instantiation_bindings.insert(to, bindings);
+        }
+        if let Some(trait_impl) = self.selected_trait_implementations.remove(&from) {
+            self.selected_trait_implementations.insert(to, trait_impl);
+        }
+        if self.exprs_with_errors.contains(&from) {
+            // Keep `from` marked as well so evaluating the wrapping expression
+            // also short-circuits in the comptime interpreter.
+            self.exprs_with_errors.insert(to);
+        }
+    }
+
     /// Look up the [`DefinitionId`] of a [`FuncId`].
     ///
     /// Panics if it's not found.

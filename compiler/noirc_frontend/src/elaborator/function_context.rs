@@ -241,6 +241,28 @@ impl Elaborator<'_> {
         self.get_function_context_mut().integer_literal_expr_ids.push(literal_expr_id);
     }
 
+    /// Updates deferred expression references in pending function contexts from `from` to `to`.
+    ///
+    /// When an expression node is relocated to a new [`ExprId`] (such as during implicit
+    /// coercion), deferred checks targeting that expression must follow it to its new ID.
+    pub(crate) fn remap_deferred_expr_id(&mut self, from: ExprId, to: ExprId) {
+        if from == to {
+            return;
+        }
+        for context in &mut self.function_context {
+            for constraint in &mut context.trait_constraints {
+                if constraint.expr == from {
+                    constraint.expr = to;
+                }
+            }
+            for expr_id in &mut context.integer_literal_expr_ids {
+                if *expr_id == from {
+                    *expr_id = to;
+                }
+            }
+        }
+    }
+
     #[tracing::instrument(level = "trace", skip_all)]
     fn get_function_context_mut(&mut self) -> &mut FunctionContext {
         let context = self.function_context.last_mut();
