@@ -2446,3 +2446,112 @@ fn operator_on_generic_resolved_to_primitive_is_primitive() {
     }
     ");
 }
+
+#[test]
+fn coerce_struct_field_array_to_vector() {
+    let src = r#"
+    struct Pair {
+        tag: u8,
+        a: [u8; 2],
+    }
+
+    struct Outer {
+        inner: Pair,
+    }
+
+    struct Holder {
+        v: [u8],
+    }
+
+    fn take_vec(v: [u8]) -> u8 {
+        v[0]
+    }
+
+    fn from_ref(p: &mut Pair) -> [u8] {
+        let v: [u8] = p.a;
+        v
+    }
+
+    fn main(x: u8) -> pub u8 {
+        let mut p = Pair { tag: 9, a: [x, 1] };
+        let outer = Outer { inner: p };
+        let v: [u8] = p.a;
+        let mut h = Holder { v: outer.inner.a };
+        h.v = p.a;
+        let via_arg = take_vec(p.a);
+        let via_ref = from_ref(&mut p);
+        v[0] + h.v[0] + via_arg + via_ref[0] + p.tag
+    }
+    "#;
+
+    let program = get_monomorphized_with_stdlib(src, &[stdlib_src::AS_VECTOR]).unwrap();
+    let rendered = program.to_string();
+    assert_eq!(
+        rendered.matches("as_vector$as_vector(").count(),
+        5,
+        "expected all 5 field coercions to emit as_vector in:\n{rendered}"
+    );
+    assert_eq!(
+        rendered.matches(".1)").count(),
+        5,
+        "expected all 5 coerced Pair::a accesses to preserve field index .1 in:\n{rendered}"
+    );
+}
+
+#[test]
+fn coerce_overloaded_operator_array_to_vector() {
+    let src = r#"
+    impl Neg for [u8; 2] {
+        fn neg(self) -> Self {
+            [self[1], self[0]]
+        }
+    }
+
+    fn negate_generic<T>(arr: [T; 2]) -> [T]
+    where
+        [T; 2]: Neg,
+    {
+        let v: [T] = -arr;
+        v
+    }
+
+    fn main(x: u8) -> pub u8 {
+        let arr = [x, 1];
+        let v: [u8] = -arr;
+        let w = negate_generic(arr);
+        v[0] + w[0]
+    }
+    "#;
+
+    let program =
+        get_monomorphized_with_stdlib(src, &[stdlib_src::AS_VECTOR, stdlib_src::NEG]).unwrap();
+    let rendered = program.to_string();
+    assert_eq!(
+        rendered.matches("as_vector$as_vector(neg$f").count(),
+        2,
+        "expected both concrete and generic coercions to wrap Neg::neg in:\n{rendered}"
+    );
+}
+
+#[test]
+fn coerce_overloaded_operator_string_to_ctstring() {
+    let src = r#"
+    impl Neg for str<3> {
+        fn neg(self) -> Self {
+            "cba"
+        }
+    }
+
+    fn main() {
+        comptime {
+            let s: str<3> = "abc";
+            let c: CtString = -s;
+            let expected: CtString = "cba";
+            assert(c == expected);
+        }
+    }
+    "#;
+
+    get_monomorphized_with_stdlib(src, &[stdlib_src::EQ, stdlib_src::NEG, stdlib_src::AS_CTSTRING])
+        .unwrap();
+}

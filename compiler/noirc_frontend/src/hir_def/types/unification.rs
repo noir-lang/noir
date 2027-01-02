@@ -11,7 +11,7 @@ use crate::{
         expr::{HirCallExpression, HirExpression, HirIdent},
         types,
     },
-    node_interner::{ExprId, NodeInterner},
+    node_interner::ExprId,
 };
 
 pub struct UnificationError;
@@ -647,11 +647,11 @@ impl Type {
             return;
         }
 
-        if self.try_array_to_vector_coercion(expected, expression, elaborator.interner) {
+        if self.try_array_to_vector_coercion(expected, expression, elaborator) {
             return;
         }
 
-        if self.try_string_to_ctstring_coercion(expected, expression, elaborator.interner) {
+        if self.try_string_to_ctstring_coercion(expected, expression, elaborator) {
             return;
         }
 
@@ -719,7 +719,7 @@ impl Type {
         &self,
         target: &Type,
         expression: ExprId,
-        interner: &mut NodeInterner,
+        elaborator: &mut Elaborator,
     ) -> bool {
         let this = self.follow_bindings();
         let target = target.follow_bindings();
@@ -727,12 +727,14 @@ impl Type {
         if let (Type::Array(element1, _size), Type::Vector(element2)) = (&this, &target) {
             // We can only do the coercion if the `as_vector` method exists.
             // This is usually true, but some tests don't have access to the standard library.
-            if let Some(as_vector) = interner.lookup_direct_method(&this, "as_vector", true) {
+            if let Some(as_vector) =
+                elaborator.interner.lookup_direct_method(&this, "as_vector", true)
+            {
                 // Still have to ensure the element types match.
                 // Don't need to issue an error here if not, it will be done in unify_with_coercions
                 let mut bindings = TypeBindings::default();
                 if element1.try_unify(element2, &mut bindings).is_ok() {
-                    invoke_function_on_expression(expression, this, target, as_vector, interner);
+                    invoke_function_on_expression(expression, this, target, as_vector, elaborator);
                     Self::apply_type_bindings(bindings);
                     return true;
                 }
@@ -745,7 +747,7 @@ impl Type {
         &self,
         target: &Type,
         expression: ExprId,
-        interner: &mut NodeInterner,
+        elaborator: &mut Elaborator,
     ) -> bool {
         let this = self.follow_bindings();
         let target = target.follow_bindings();
@@ -758,12 +760,14 @@ impl Type {
             Type::String(..) | Type::FmtString(..) => {
                 // as_ctstring is defined as a trait method
                 for (func_id, trait_id, _) in
-                    interner.lookup_trait_methods(&this, "as_ctstring", true)
+                    elaborator.interner.lookup_trait_methods(&this, "as_ctstring", true)
                 {
                     // Look up the one that's in the standard library.
-                    let trait_ = interner.get_trait(trait_id);
+                    let trait_ = elaborator.interner.get_trait(trait_id);
                     if trait_.crate_id.is_stdlib() && trait_.name.as_str() == "AsCtString" {
-                        invoke_function_on_expression(expression, this, target, func_id, interner);
+                        invoke_function_on_expression(
+                            expression, this, target, func_id, elaborator,
+                        );
                         return true;
                     }
                 }
@@ -803,10 +807,10 @@ fn invoke_function_on_expression(
     expression_type: Type,
     target_type: Type,
     method: crate::node_interner::FuncId,
-    interner: &mut NodeInterner,
+    elaborator: &mut Elaborator,
 ) {
-    let method_id = interner.function_definition_id(method);
-    let location = interner.expr_location(&expression);
+    let method_id = elaborator.interner.function_definition_id(method);
+    let location = elaborator.interner.expr_location(&expression);
     let method = HirExpression::Ident(HirIdent::non_trait_method(method_id, location), None);
     let func_type = Type::Function(
         vec![expression_type.clone()],
@@ -814,18 +818,21 @@ fn invoke_function_on_expression(
         Box::new(Type::Unit),
         false,
     );
-    let func = interner.push_expr_full(method, location, func_type);
+    let func = elaborator.interner.push_expr_full(method, location, func_type);
 
     // Copy the expression and give it a new ExprId. The old one
-    // will be mutated in place into a Call expression.
-    let argument = interner.expression(&expression);
-    let argument = interner.push_expr_full(argument, location, expression_type);
+    // will be mutated in place into a Call expression, so transfer its
+    // ExprId-keyed metadata and deferred references to the copy.
+    let argument = elaborator.interner.expression(&expression);
+    let argument = elaborator.interner.push_expr_full(argument, location, expression_type);
+    elaborator.interner.move_expr_metadata(expression, argument);
+    elaborator.remap_deferred_expr_id(expression, argument);
 
     let arguments = vec![argument];
     let is_macro_call = false;
     let call = HirExpression::Call(HirCallExpression { func, arguments, location, is_macro_call });
-    interner.replace_expr(&expression, call);
-    interner.push_expr_type(expression, target_type);
+    elaborator.interner.replace_expr(&expression, call);
+    elaborator.interner.push_expr_type(expression, target_type);
 }
 
 #[cfg(test)]
